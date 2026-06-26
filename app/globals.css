@@ -1,0 +1,224 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
+}
+
+/* Nhãn địa chỉ chạy MỘT CHIỀU phải→trái liên tục (2 bản nối nhau, dịch -50% là khớp seamless). */
+@keyframes loc-marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+.loc-marquee-run {
+  animation-name: loc-marquee;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+@media (prefers-reduced-motion: reduce) {
+  .loc-marquee-run { animation: none !important; transform: none !important; }
+}
+
+/* Hiệu ứng "nẩy mạnh" kiểu Shopee — scale lớn + lắc + đổi màu rose tạm thời. */
+@keyframes cart-bump {
+  0%   { transform: scale(1) rotate(0deg); color: rgb(71, 85, 105); }
+  15%  { transform: scale(1.65) rotate(-14deg); color: rgb(244, 63, 94); }
+  30%  { transform: scale(1.45) rotate(12deg); color: rgb(244, 63, 94); }
+  45%  { transform: scale(1.55) rotate(-8deg); color: rgb(244, 63, 94); }
+  60%  { transform: scale(1.35) rotate(5deg); color: rgb(244, 63, 94); }
+  80%  { transform: scale(1.15) rotate(-2deg); color: rgb(244, 63, 94); }
+  100% { transform: scale(1) rotate(0deg); color: rgb(71, 85, 105); }
+}
+.animate-cart-bump { animation: cart-bump 0.9s cubic-bezier(.36,.07,.19,.97); transform-origin: center; }
+.animate-cart-bump svg { color: inherit; }
+
+/* Ring nhấp nháy quanh badge số lượng để hút mắt. */
+@keyframes cart-ring {
+  0%   { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.7); transform: scale(1); }
+  50%  { transform: scale(1.4); }
+  70%  { box-shadow: 0 0 0 14px rgba(244, 63, 94, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0); transform: scale(1); }
+}
+.animate-cart-ring { animation: cart-ring 0.8s ease-out; }
+
+/* "+1" bay lên từ giỏ hàng — visual feedback rõ như Shopee. */
+@keyframes cart-plus-one {
+  0%   { opacity: 0; transform: translate(-50%, 0) scale(0.5); }
+  15%  { opacity: 1; transform: translate(-50%, -8px) scale(1.1); }
+  100% { opacity: 0; transform: translate(-50%, -36px) scale(1); }
+}
+.animate-cart-plus-one {
+  position: absolute;
+  left: 50%;
+  top: -4px;
+  color: rgb(244, 63, 94);
+  font-weight: 800;
+  font-size: 13px;
+  pointer-events: none;
+  animation: cart-plus-one 0.9s ease-out forwards;
+  text-shadow: 0 1px 2px rgba(0,0,0,.1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-cart-bump, .animate-cart-ring, .animate-cart-plus-one { animation: none !important; }
+}
+
+/* Lửa nhảy múa cho icon 🔥 trong "Giá hời quanh đây": phóng to + xoay + nhún lên
+   xuống (ngọn lửa liếm) + quầng sáng ấm cam/vàng nhấp nháy → cảm giác cháy thật. */
+@keyframes fire-flicker {
+  0%   { transform: scale(1)    rotate(-3deg) translateY(0);      filter: brightness(1)    drop-shadow(0 0 2px rgba(251,146,60,.45)); }
+  15%  { transform: scale(1.22) rotate(3deg)  translateY(-1px);   filter: brightness(1.22) drop-shadow(0 1px 5px rgba(251,146,60,.85)); }
+  30%  { transform: scale(1.06) rotate(-5deg) translateY(.5px);   filter: brightness(1.06) drop-shadow(0 0 3px rgba(249,115,22,.6)); }
+  45%  { transform: scale(1.28) rotate(4deg)  translateY(-1.5px); filter: brightness(1.3)  drop-shadow(0 1px 7px rgba(251,191,36,.95)); }
+  60%  { transform: scale(1.1)  rotate(-2deg) translateY(0);      filter: brightness(1.12) drop-shadow(0 0 4px rgba(251,146,60,.7)); }
+  75%  { transform: scale(1.2)  rotate(2deg)  translateY(-1px);   filter: brightness(1.2)  drop-shadow(0 1px 6px rgba(249,115,22,.8)); }
+  90%  { transform: scale(1.05) rotate(-4deg) translateY(.5px);   filter: brightness(1.05) drop-shadow(0 0 3px rgba(251,146,60,.55)); }
+  100% { transform: scale(1)    rotate(-3deg) translateY(0);      filter: brightness(1)    drop-shadow(0 0 2px rgba(251,146,60,.45)); }
+}
+.animate-fire {
+  display: inline-block;
+  animation: fire-flicker 1.05s ease-in-out infinite;
+  transform-origin: bottom center;
+  will-change: transform, filter;
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-fire { animation: none !important; }
+}
+
+/* Nốt nhạc nhảy múa cho icon 🎵 ở khu "Nhạc bản quyền": nhún lên xuống + lắc nghiêng
+   theo nhịp, kèm phóng to nhẹ → cảm giác đang "bật nhạc". */
+@keyframes note-dance {
+  0%   { transform: translateY(0)     rotate(-10deg) scale(1);    }
+  25%  { transform: translateY(-3px)  rotate(8deg)   scale(1.12); }
+  50%  { transform: translateY(0)     rotate(-6deg)  scale(1);    }
+  75%  { transform: translateY(-2px)  rotate(10deg)  scale(1.08); }
+  100% { transform: translateY(0)     rotate(-10deg) scale(1);    }
+}
+.animate-note {
+  display: inline-block;
+  animation: note-dance 0.9s ease-in-out infinite;
+  transform-origin: bottom center;
+  will-change: transform;
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-note { animation: none !important; }
+}
+
+/**
+ * Liquid Glass material — tham khảo iOS 26 / macOS 27 (Apple WWDC25):
+ * - backdrop saturate cao để bắt sắc nền (chứ không "đục như sương" như iOS cũ)
+ * - top/bottom inner highlight tạo cảm giác có cạnh kính bắt sáng (rim light)
+ * - outer shadow nhiều lớp cho cảm giác lơ lửng
+ * - top→bottom gradient bg để chiều cao có chiều sâu (chứ không phẳng 1 màu)
+ */
+.liquid-glass {
+  position: relative;
+  /* Tăng opacity (92%→85%) để text dài đọc rõ trên bất kỳ nền phía sau —
+   * vẫn giữ cảm giác kính (saturate/brightness/highlight) nhưng không "đoán nội dung". */
+  background:
+    linear-gradient(180deg,
+      rgba(255, 255, 255, 0.92) 0%,
+      rgba(255, 255, 255, 0.85) 100%);
+  backdrop-filter: blur(48px) saturate(180%) brightness(106%);
+  -webkit-backdrop-filter: blur(48px) saturate(180%) brightness(106%);
+  border: 0.5px solid rgba(255, 255, 255, 0.6);
+  box-shadow:
+    /* outer cast — depth */
+    0 24px 60px -12px rgba(15, 23, 42, 0.22),
+    0 8px 18px -4px rgba(15, 23, 42, 0.14),
+    /* top inner highlight — light reflecting off the rim */
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.95),
+    /* side rim glow */
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.5),
+    /* bottom soft shadow — depth inside */
+    inset 0 -1px 1px 0 rgba(0, 0, 0, 0.04);
+}
+/* Pseudo border gradient bắt sáng chéo — mimic refraction/reflection trên kính */
+.liquid-glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(135deg,
+    rgba(255, 255, 255, 0.85) 0%,
+    rgba(255, 255, 255, 0.25) 28%,
+    rgba(255, 255, 255, 0.05) 50%,
+    rgba(255, 255, 255, 0.25) 72%,
+    rgba(255, 255, 255, 0.7) 100%);
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+          mask-composite: exclude;
+  pointer-events: none;
+  z-index: 1;
+}
+/* Dark scheme — kính tối hơn nhưng vẫn highlight cạnh sáng */
+@media (prefers-color-scheme: dark) {
+  .liquid-glass {
+    background:
+      linear-gradient(180deg,
+        rgba(30, 41, 59, 0.72) 0%,
+        rgba(15, 23, 42, 0.55) 100%);
+    border-color: rgba(255, 255, 255, 0.12);
+    box-shadow:
+      0 24px 60px -12px rgba(0, 0, 0, 0.55),
+      0 8px 18px -4px rgba(0, 0, 0, 0.35),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.18),
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.08),
+      inset 0 -1px 1px 0 rgba(0, 0, 0, 0.3);
+  }
+}
+
+/* Style cho MapLibre popups (bản đồ) — nền trắng đục hoàn toàn để che map layer phía sau. */
+.maplibregl-popup-content {
+  background: #ffffff !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-radius: 14px !important;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.15), 0 0 0 1px rgba(0, 0, 0, 0.06) !important;
+  padding: 12px 14px !important;
+}
+.maplibregl-popup-tip {
+  border-top-color: #ffffff !important;
+  border-bottom-color: #ffffff !important;
+}
+/* Nút X đóng popup pin — to rõ hơn để user thấy & bấm dễ trên mobile. */
+.maplibregl-popup-close-button {
+  position: absolute !important;
+  top: 6px !important;
+  right: 6px !important;
+  width: 26px !important;
+  height: 26px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  border-radius: 999px !important;
+  background: rgba(255, 255, 255, 0.9) !important;
+  color: #475569 !important;
+  font-size: 18px !important;
+  line-height: 1 !important;
+  padding: 0 !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15) !important;
+  border: 1px solid rgba(0, 0, 0, 0.06) !important;
+  cursor: pointer !important;
+}
+.maplibregl-popup-close-button:hover {
+  background: #fff !important;
+  color: #0f172a !important;
+}
+/* Chừa chỗ cho nút X ở góc phải — content không bị đè lên */
+/* max-width nhỏ + max-height giới hạn theo map container để popup luôn nằm trong khung */
+.maplibregl-popup-content {
+  padding-right: 40px !important;
+  max-width: min(220px, 80vw) !important;
+  max-height: min(240px, 50vh) !important;
+  overflow-y: auto !important;
+  box-sizing: border-box;
+}

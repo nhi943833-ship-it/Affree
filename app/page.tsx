@@ -1,0 +1,5154 @@
+"use client";
+
+import dynamic from "next/dynamic";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import { startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import type { CartItem, Catalog, MealWindow, Offer, Product, ProductGroup, RankedOffer, Store, Tui } from "@/lib/types";
+import { chainColor, chainLabel, findChainBySlug, getStore, getStores, setDynamicStores, storeCurrency } from "@/lib/stores";
+import { TrimmedLogo } from "@/components/TrimmedLogo";
+import { MusicWidget } from "@/components/MusicWidget";
+import { AlbumModal } from "@/components/AlbumModal";
+import { isMusicAlbum } from "@/lib/music-albums";
+import {
+  cheapestInStock,
+  directionsUrl,
+  distanceKm,
+  formatMoney,
+  rankOffersForProduct,
+  searchProductsRanked,
+} from "@/lib/util";
+import { addPurchase, getPurchases } from "@/lib/purchases";
+import { getProfile, saveProfile } from "@/lib/profile";
+import { addAlert, getAlertForProduct, removeAlert } from "@/lib/alerts";
+import type { PriceAlert } from "@/lib/types";
+import { getViewCounts, recordView } from "@/lib/recent";
+import { APP_VERSION, VERSION_HISTORY, ROADMAP } from "@/lib/version";
+import { type Lang, langForCountry, tr, unitLabel } from "@/lib/i18n";
+import { catLabel, productLabel } from "@/lib/i18n-catalog";
+import { regionFromLatLng, regionFromText, storeRegionKey } from "@/lib/region";
+import { findBrandBySlug, findCategoryBySlug, findGroupBySlug, findProductBySlug, slugify } from "@/lib/slug";
+import { ChainBadge } from "@/components/ChainBadge";
+import { Logo } from "@/components/Logo";
+import { QtyInput } from "@/components/QtyInput";
+import type { MapMarker } from "@/components/MapView";
+
+const MapView = dynamic(() => import("@/components/MapView"), { ssr: false });
+const OrderAgentModal = dynamic(() => import("@/components/OrderAgentModal"), { ssr: false });
+const CartModal = dynamic(() => import("@/components/CartModal"), { ssr: false });
+const StoreProductsPage = dynamic(() => import("@/components/StoreProductsPage"), { ssr: false });
+
+const HCM_CENTER: [number, number] = [10.7769, 106.7009];
+
+/**
+ * Rút "khu vực" = phường/xã + quận/huyện từ address Nominatim. Dùng làm KHOÁ cho
+ * "bán chạy khu vực" (mỗi phường có gu mua khác nhau). Trống nếu không xác định được.
+ */
+function areaFromAddress(a: Record<string, string> | undefined): string {
+  if (!a) return "";
+  const ward = a.suburb || a.quarter || a.neighbourhood || a.village || a.hamlet || "";
+  const district = a.city_district || a.district || a.county || "";
+  return [ward, district].filter(Boolean).join(" · ");
+}
+
+// Sau sáp nhập đơn vị hành chính TP.HCM (2025), dữ liệu OSM hay gán SAI cấp "city"
+// cho phường (vd đường Phan Đình Phùng ở Phú Nhuận bị ghi city="Thủ Đức"). Toạ độ
+// thì đúng — chỉ nhãn quận/thành phố con là sai. Với địa chỉ TP.HCM ta bỏ cấp "city"
+// không tin cậy này, chỉ giữ phường (đã đủ định danh) + "TP.HCM".
+function isHCMC(a: Record<string, string> | undefined): boolean {
+  if (!a) return false;
+  const blob = `${a.state ?? ""} ${a.city ?? ""} ${a.region ?? ""} ${a["ISO3166-2-lvl4"] ?? ""}`
+    .toLowerCase();
+  return (
+    blob.includes("hồ chí minh") ||
+    blob.includes("ho chi minh") ||
+    blob.includes("vn-sg")
+  );
+}
+
+/** Nhãn địa chỉ gọn, đáng tin. VN/TP.HCM: số nhà·đường, phường, TP.HCM (bỏ cấp city sai). */
+function cleanLabel(a: Record<string, string> | undefined, fallback: string): string {
+  if (!a) return fallback;
+  const road = [a.house_number, a.road].filter(Boolean).join(" ");
+  const ward = a.suburb || a.quarter || a.neighbourhood || a.village || a.hamlet || "";
+  if ((a.country_code ?? "").toLowerCase() === "vn" && isHCMC(a)) {
+    const parts = [road, ward, "TP.HCM"].filter(Boolean);
+    return parts.length ? parts.join(", ") : fallback;
+  }
+  const parts = [
+    road,
+    ward,
+    a.city_district || a.district || a.county,
+    a.city || a.town,
+  ].filter(Boolean);
+  return parts.length ? parts.join(", ") : fallback;
+}
+
+/** Đổi toạ độ → { địa chỉ gọn, khu vực (phường·quận), mã quốc gia } bằng Nominatim (OSM). Lỗi → rỗng. */
+async function reverseGeocode(
+  lat: number,
+  lng: number
+): Promise<{ label: string; area: string; cc: string }> {
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`;
+    const res = await fetch(url);
+    if (!res.ok) return { label: "", area: "", cc: "" };
+    const data = await res.json();
+    const a = data?.address ?? {};
+    return {
+      label: cleanLabel(a, data?.display_name ?? ""),
+      area: areaFromAddress(a),
+      cc: (a.country_code ?? "").toLowerCase(),
+    };
+  } catch {
+    return { label: "", area: "", cc: "" };
+  }
+}
+
+/**
+ * Suy VÙNG (tỉnh/thành) của vị trí người dùng từ toạ độ + nhãn địa chỉ + mã quốc gia.
+ * Ngoài VN → "" (dùng bộ lọc theo quốc gia sẵn có). Ưu tiên bbox (TP.HCM), rồi tên trong text.
+ */
+function computeUserRegion(lat: number, lng: number, cc: string, label?: string, area?: string): string {
+  if (cc && cc !== "vn") return "";
+  return regionFromLatLng(lat, lng) || regionFromText(label) || regionFromText(area) || "";
+}
+
+// Khung nhìn (viewbox) bao vùng TP.HCM mở rộng — tất cả cửa hàng đều ở đây.
+// Dùng để ưu tiên kết quả geocode trong vùng, tránh chọn nhầm đường trùng tên ở
+// tỉnh khác (vd "Nguyễn Quang Bích" có ở Rạch Giá, Huế… cách HCM ~200km).
+// Format Nominatim: viewbox=<lonMin>,<latMax>,<lonMax>,<latMin>
+const HCM_VIEWBOX = "106.30,11.20,107.05,10.30";
+
+// KHÔNG khoá countrycodes=vn nữa: cho phép gõ địa chỉ Mỹ (và quốc gia khác).
+// Vẫn ưu tiên (bounded) vùng TP.HCM trước để địa chỉ VN không bị nhầm sang tỉnh/nước
+// khác; nếu trong vùng không có kết quả mới mở ra toàn cầu.
+async function nominatimSearch(q: string, bounded: boolean): Promise<GeoResult[]> {
+  const url =
+    `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}` +
+    `&addressdetails=1&limit=6` +
+    `&viewbox=${HCM_VIEWBOX}${bounded ? "&bounded=1" : ""}`;
+  const res = await fetch(url);
+  if (!res.ok) return [];
+  const data = await res.json();
+  // Nếu query bắt đầu bằng số nhà (vd "234 nguyễn...") nhưng Nominatim không trả house_number,
+  // tự prepend số nhà vào label để gợi ý hiển thị đúng địa chỉ user đang tìm.
+  const houseNumMatch = q.trim().match(/^(\d+[-/]?\d*[a-zA-Z]?)\s/);
+  const queryHouseNum = houseNumMatch ? houseNumMatch[1] : null;
+  return (Array.isArray(data) ? data : [])
+    .map((d: { display_name?: string; lat?: string; lon?: string; address?: Record<string, string> }) => {
+      let label = cleanLabel(d.address, d.display_name ?? "");
+      if (queryHouseNum && !d.address?.house_number && !/^\d/.test(label)) {
+        label = `${queryHouseNum} ${label}`;
+      }
+      return {
+        label,
+        lat: parseFloat(d.lat ?? ""),
+        lng: parseFloat(d.lon ?? ""),
+        area: areaFromAddress(d.address),
+        cc: (d.address?.country_code ?? "").toLowerCase(),
+      };
+    })
+    .filter((r: GeoResult) => Number.isFinite(r.lat) && Number.isFinite(r.lng));
+}
+
+/**
+ * Tìm địa chỉ → toạ độ (forward geocode) qua Nominatim/OSM.
+ * Ưu tiên (bounded) trong vùng TP.HCM để không chọn nhầm đường trùng tên ở tỉnh khác;
+ * nếu trong vùng không có kết quả NÀO KHỚP QUERY thì mới nới ra toàn cầu.
+ * (Quirk Nominatim: bounded=1 vẫn trả "popular places" trong viewbox khi query
+ * không match gì → user gõ "california" lại thấy SC Vivo City. Fix: filter kết
+ * quả bounded theo query string đã chuẩn hoá dấu; rỗng → fallback global.)
+ */
+function normalizeForMatch(s: string): string {
+  return (s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/[đ]/g, "d");
+}
+
+async function forwardGeocode(q: string): Promise<GeoResult[]> {
+  try {
+    const qNorm = normalizeForMatch(q.trim());
+    const inHcm = await nominatimSearch(q, true);
+    const matched = inHcm.filter((r) => normalizeForMatch(r.label).includes(qNorm));
+    if (matched.length) return matched;
+    return await nominatimSearch(q, false);
+  } catch {
+    return [];
+  }
+}
+
+type GeoResult = { label: string; lat: number; lng: number; area?: string; cc?: string };
+type Loc = { lat: number; lng: number } | null;
+type SortBy = "price" | "distance";
+type MobileView = "list" | "map";
+
+const CAT_EMOJI: Record<string, string> = {
+  Sữa: "🥛",
+  "Gia vị - Dầu ăn": "🫗",
+  "Mẹ & Bé": "🍼",
+  "Hóa phẩm": "🧴",
+  "Gạo - Mì": "🍚",
+  "Trứng - Thịt": "🥚",
+};
+
+const PAGE_SIZE = 50;
+import { CATEGORY_GROUPS, GROUP_TILE, DEFAULT_TILE_EMOJIS, DEFAULT_TILE_TINTS, categoryGroup, buildCategoryTiles, type ServiceTile } from "@/lib/categories";
+
+
+
+// Chuẩn hoá nhãn ngành hàng: ô VIẾT HOA TOÀN BỘ (vd "NƯỚC LAU SÀN", "GEL GỘI") → dạng câu
+// ("Nước lau sàn", "Gel gội") cho đồng đều; nhãn đã viết thường/hỗn hợp giữ nguyên.
+function prettyCat(raw: string): string {
+  const t = (raw || "").trim();
+  if (!t) return t;
+  if (/[a-zà-ỹ]/i.test(t) && t === t.toUpperCase()) {
+    const lower = t.toLowerCase();
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  }
+  return t;
+}
+
+
+// Bộ lọc nhanh ở màn chính — đề xuất "deal hời / giá hời / bán chạy" từ dữ liệu thật.
+type QuickFilter = "deal" | "cheap" | "hot";
+const QUICK_FILTERS: { key: QuickFilter; label: string; emoji: string }[] = [
+  { key: "deal", label: "Deal hời", emoji: "🏷️" },
+  { key: "cheap", label: "Giá hời", emoji: "💰" },
+  { key: "hot", label: "Bán chạy khu vực", emoji: "🔥" },
+];
+
+// ⚙️ KHUNG GIỜ BỮA ĂN MẶC ĐỊNH cho session "Đồ ăn".
+// ƯU TIÊN: nếu tab "Khung giờ bữa ăn" trong Google Sheet có dữ liệu → DÙNG SHEET; sheet trống/chưa
+// tạo → dùng mảng dưới đây. (Cấu hình ở sheet: cột "Từ giờ" · "Tên hiển thị" · "Tên tiếng Anh".)
+//  - `from`: giờ bắt đầu (0–23, theo giờ ĐỊA PHƯƠNG nơi đang xem). Khung kéo dài tới `from`
+//    của mục KẾ TIẾP; mục cuối vắt qua nửa đêm tới `from` của mục đầu.
+//  - `label`: tên tiếng Việt. Khi ở nước ngoài: ưu tiên `en` (nếu có), không thì tra EN_DICT.
+//  - Mảng rỗng (và sheet cũng trống) → tắt tính năng (session giữ tên gốc "Đồ ăn").
+const MEAL_WINDOWS: MealWindow[] = [
+  { from: 5,  label: "Bữa sáng quanh đây" },
+  { from: 10, label: "Bữa trưa quanh đây" },
+  { from: 14, label: "Bữa xế quanh đây" },
+  { from: 17, label: "Bữa tối quanh đây" },
+  { from: 22, label: "Bữa khuya quanh đây" },
+];
+/** Chọn khung bữa theo giờ (0–23): mục cuối có `from` ≤ giờ; nếu giờ nhỏ hơn mọi `from`
+ *  → thuộc khung cuối ngày (vắt qua nửa đêm). Mảng rỗng → null. */
+function pickMealWindow(hour: number, windows: MealWindow[]): MealWindow | null {
+  if (!windows.length) return null;
+  const sorted = [...windows].sort((a, b) => a.from - b.from);
+  let win = sorted[sorted.length - 1]; // mặc định khung cuối (vắt qua nửa đêm)
+  for (const w of sorted) if (hour >= w.from) win = w;
+  return win;
+}
+
+// Dịch vụ "tĩnh" (link ngoài / sắp ra mắt) — luôn hiện. Các ô DANH MỤC sản phẩm
+// được tạo ĐỘNG từ dữ liệu Google Sheet (xem buildCategoryTiles bên dưới), nên thêm
+// danh mục mới trong sheet là tự mọc thêm ô, không cần sửa code.
+const SERVICE_LEAD: ServiceTile[] = [];
+// Tệp bị ẩn khỏi lưới "Dịch vụ quanh đây" dù còn trong Google Sheet (so khớp theo nhãn, bỏ dấu/hoa-thường).
+const HIDDEN_TILE_LABELS = new Set(["đi chợ"]);
+const SERVICE_TAIL: ServiceTile[] = [
+  { key: "cam-do", label: "Cầm đồ", emoji: "🏦", tint: "bg-orange-100 text-orange-700", kind: "soon" },
+  { key: "dinh-gia", label: "Định giá", emoji: "📊", tint: "bg-sky-100 text-sky-700", kind: "link", url: "https://homeinfo68.com" },
+  { key: "xay-dung", label: "Xây dựng", emoji: "🏗️", tint: "bg-yellow-100 text-yellow-700", kind: "link", url: "https://housecons68.com" },
+  { key: "bds", label: "Nhà đất", emoji: "🏠", tint: "bg-teal-100 text-teal-700", kind: "link", url: "https://homeinfo68.com" },
+];
+
+// Số sản phẩm chuỗi THXL tối đa được ghim lên đầu danh sách (~2 hàng × lưới 4 cột).
+const PIN_THXL_TOP = 8;
+
+
+/**
+ * Dựng ô dịch vụ TỪ TAB "tệp" của Google Sheet (catalog.groups). Thứ tự = thứ tự dòng.
+ * - link là URL  → ô mở trang ngoài (kind "link").
+ * - link = "soon"/"sắp" → ô sắp ra mắt (kind "soon").
+ * - link trống   → ô LỌC sản phẩm theo tệp (chỉ hiện nếu tệp đó có sản phẩm).
+ * Emoji lấy từ sheet; màu lấy theo GROUP_TILE (nếu là tệp chuẩn) hoặc màu mặc định.
+ */
+function buildTilesFromGroups(
+  groups: ProductGroup[],
+  products: { name?: string; brand?: string; category?: string; group?: string }[]
+): ServiceTile[] {
+  const tiles: ServiceTile[] = [];
+  groups.forEach((g, i) => {
+    const label = (g.label || "").trim();
+    if (!label) return;
+    const link = (g.link || "").trim();
+    const isUrl = /^https?:\/\//i.test(link);
+    const isSoon = !isUrl && /^(soon|sắp|sap|coming)/i.test(link.toLowerCase());
+    const known = GROUP_TILE[label];
+    const emoji = (g.emoji || "").trim() || known?.emoji || DEFAULT_TILE_EMOJIS[i % DEFAULT_TILE_EMOJIS.length];
+    const tint = known?.tint ?? DEFAULT_TILE_TINTS[i % DEFAULT_TILE_TINTS.length];
+    // Hiển thị ĐÚNG tên người dùng gõ trong tab "tệp" (không ép theo nhãn nội bộ GROUP_TILE).
+    const display = label;
+    // Tile "Liên hệ dịch vụ - Affree" — bất kể link trong sheet, luôn coi là "link" để
+    // openService nhận diện và mở popup form liên hệ trong app (không mở URL ngoài).
+    const isContactAffree = /liên hệ.*affree/i.test(label);
+    if (isContactAffree) {
+      tiles.push({ key: `contact-${label}`, label: display, emoji, tint, kind: "link", url: link || "#contact" });
+    } else if (isUrl) {
+      tiles.push({ key: `lnk-${label}`, label: display, emoji, tint, kind: "link", url: link });
+    } else if (isSoon) {
+      tiles.push({ key: `soon-${label}`, label: display, emoji, tint, kind: "soon" });
+    } else {
+      // Tệp link trống = ô LỌC sản phẩm. Hiển thị ĐÚNG theo danh sách trong tab "tệp"
+      // của Google Sheet (kể cả tệp chưa có sản phẩm), để web phản ánh trọn vẹn cấu hình.
+      tiles.push({ key: `cat-${label}`, label: display, emoji, tint, kind: "filter", cat: label });
+    }
+  });
+  return tiles;
+}
+
+/**
+ * Suy ra "nguồn ảnh" thân thiện từ URL ảnh (để ghi công + minh bạch pháp lý).
+ * Ảnh là tài sản của nhà bán lẻ/nhà sản xuất — hiển thị kèm nguồn, không nhận là của mình.
+ */
+/** Lấy link TRANG CHỦ (origin) từ một URL bất kỳ — vd ".../sua-tuoi/abc" → "https://www.bachhoaxanh.com". */
+function homepageOf(url?: string): string {
+  if (!url) return "";
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Khoá NGUỒN bán của 1 offer (để gom sản phẩm "theo cửa hàng"):
+ *  - cửa hàng/chuỗi có trong danh bạ → dùng .chain (vd "bhx", "astrabean")
+ *  - nguồn online chỉ có mã (vd "THXL", "TDAT") → dùng chính mã đó
+ * Dùng CHUNG cho cả phần gom nhóm lẫn bộ lọc activeChain để 2 nơi luôn khớp.
+ */
+function sourceKeyOf(storeId: string): string {
+  return getStore(storeId)?.chain ?? String(storeId).trim();
+}
+
+/** Parse "#rgb" / "#rrggbb" / "rgb(r,g,b)" / "rgba(...)" → {r,g,b}; null nếu không parse được. */
+function parseRgb(css?: string): { r: number; g: number; b: number } | null {
+  if (!css) return null;
+  const s = css.trim();
+  if (s.startsWith("#")) {
+    let h = s.slice(1);
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+    if (h.length !== 6) return null;
+    const n = parseInt(h, 16);
+    if (Number.isNaN(n)) return null;
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  }
+  const m = s.match(/rgba?\(([^)]+)\)/i);
+  if (m) {
+    const p = m[1].split(",").map((x) => parseFloat(x));
+    if (p.length >= 3 && p.every((v, i) => i > 2 || !Number.isNaN(v))) return { r: p[0], g: p[1], b: p[2] };
+  }
+  return null;
+}
+
+/** Làm ĐẬM một màu (nhân RGB với factor < 1) → dùng cho viền theo màu nền logo. Lỗi → trả màu gốc. */
+function darkenColor(css: string, factor = 0.62): string {
+  const rgb = parseRgb(css);
+  if (!rgb) return css;
+  const f = Math.max(0, Math.min(1, factor));
+  return `rgb(${Math.round(rgb.r * f)}, ${Math.round(rgb.g * f)}, ${Math.round(rgb.b * f)})`;
+}
+
+/** Trả màu kèm độ trong suốt (alpha) → dùng cho viền nhạt. Lỗi → trả màu gốc. */
+function rgbaColor(css: string, alpha: number): string {
+  const rgb = parseRgb(css);
+  if (!rgb) return css;
+  return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`;
+}
+
+function formatCheckedAt(raw: string): string {
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return raw; // không parse được → trả raw
+  const h = d.getHours();
+  const m = d.getMinutes();
+  const timeStr = m === 0 ? `${h}h` : `${h}h${String(m).padStart(2, "0")}`;
+  return `${timeStr} ngày ${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear()}`;
+}
+
+/**
+ * Suy quốc gia của 1 cửa hàng vật lý từ lat/lng (bbox xấp xỉ). Online store → undefined
+ * (hiển thị ở mọi quốc gia). Trả về country code lowercase ("vn"/"us"/"ca"…) hoặc undefined.
+ */
+function storeCountryCode(store: { lat?: number; lng?: number; online?: boolean } | undefined): string | undefined {
+  if (!store || store.online) return undefined;
+  const { lat, lng } = store;
+  if (lat == null || lng == null) return undefined;
+  // VN: ~8–24°N, 102–110°E
+  if (lat >= 8 && lat <= 24 && lng >= 102 && lng <= 110) return "vn";
+  // US continental: ~24–50°N, -125 đến -66°W
+  if (lat >= 24 && lat <= 50 && lng >= -125 && lng <= -66) return "us";
+  // Canada: ~41–84°N, -141 đến -52°W
+  if (lat >= 41 && lat <= 84 && lng >= -141 && lng <= -52) return "ca";
+  return undefined;
+}
+
+function imageSource(url?: string): string | null {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    const h = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    if (h.includes("tgdd") && path.includes("bhx")) return "Bách Hóa Xanh";
+    if (h.includes("tgdd")) return "Thế Giới Di Động";
+    if (h.includes("coop")) return "Co.opmart";
+    if (h.includes("slatic") || h.includes("lazada")) return "Lazada";
+    if (h.includes("shopee")) return "Shopee";
+    if (h.includes("tiki")) return "Tiki";
+    if (h.includes("winmart") || h.includes("vincommerce")) return "WinMart";
+    if (h.includes("openfoodfacts")) return "Open Food Facts";
+    return h.replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+function ProductThumb({
+  product,
+  size = 48,
+  contain = false,
+  fill = false,
+}: {
+  product: Product;
+  size?: number;
+  contain?: boolean;
+  fill?: boolean;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (product.image && !failed) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        src={product.image}
+        alt=""
+        loading="lazy"
+        onError={() => setFailed(true)}
+        style={fill ? undefined : { width: size, height: size }}
+        className={
+          fill
+            ? "h-full w-full rounded-lg object-contain"
+            : `shrink-0 rounded-lg ${contain ? "object-contain" : "border border-slate-100 object-cover"}`
+        }
+      />
+    );
+  }
+  return (
+    <span
+      style={fill ? { fontSize: 64 } : { width: size, height: size, fontSize: size * 0.5 }}
+      className={`flex items-center justify-center rounded-lg bg-emerald-50 ${
+        fill ? "h-full w-full" : "shrink-0"
+      }`}
+    >
+      {CAT_EMOJI[product.category] ?? "🛒"}
+    </span>
+  );
+}
+
+/**
+ * Nhãn 1 dòng: nếu CHỮ DÀI HƠN khung thì tự CUỘN ngang qua lại (marquee) để đọc được trọn vẹn
+ * mà không phải nới rộng khung — dùng cho dòng vị trí trên mobile (tránh chiếm diện tích header).
+ * Chữ ngắn → đứng yên (truncate bình thường).
+ */
+function MarqueeText({ children, className = "", grow = true }: { children: string; className?: string; grow?: boolean }) {
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  const measureRef = useRef<HTMLSpanElement>(null);
+  const [run, setRun] = useState(false);
+  const [dur, setDur] = useState(10);
+  useEffect(() => {
+    const measure = () => {
+      const w = wrapRef.current;
+      const m = measureRef.current;
+      if (!w || !m) return;
+      const over = m.scrollWidth > w.clientWidth + 2;
+      setRun(over);
+      // tốc độ ~30px/s, tối thiểu 6s
+      if (over) setDur(Math.max(6, Math.round((m.scrollWidth + 40) / 30)));
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [children]);
+  const runStyle: CSSProperties = { animationDuration: `${dur}s` };
+  return (
+    <span ref={wrapRef} className={`relative block min-w-0 overflow-hidden text-left ${grow ? "flex-1" : ""} ${className}`}>
+      {/* bản đo ẩn để biết chữ có dài hơn khung không */}
+      <span ref={measureRef} aria-hidden className="invisible absolute left-0 top-0 whitespace-nowrap">
+        {children}
+      </span>
+      {run ? (
+        // Chạy MỘT CHIỀU phải→trái liên tục: 2 bản nối nhau, dịch -50% là khớp seamless.
+        <span className="loc-marquee-run flex w-max whitespace-nowrap" style={runStyle}>
+          <span className="pr-10">{children}</span>
+          <span className="pr-10" aria-hidden>{children}</span>
+        </span>
+      ) : (
+        <span className="block truncate">{children}</span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * Hàng cuộn ngang dùng chung cho các khu vực sản phẩm ("session" ở trang chủ:
+ * Worldcup, Đồ uống, Hàng thiết yếu…). Tự quản ref + trạng thái mũi tên ‹ › riêng,
+ * nên dùng được trong vòng .map mà không đụng state toàn cục.
+ * Mũi tên chỉ hiện trên màn hình lớn (web) — điện thoại vẫn vuốt như cũ.
+ */
+function ScrollRow({ className = "", children }: { className?: string; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [arrows, setArrows] = useState({ left: false, right: false });
+  function update() {
+    const el = ref.current;
+    if (!el) return;
+    setArrows({
+      left: el.scrollLeft > 4,
+      right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4,
+    });
+  }
+  useEffect(() => {
+    update();
+    const onResize = () => update();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // chạy lại khi nội dung đổi (catalog nạp xong)
+  }, [children]);
+  const by = (dir: number) =>
+    ref.current?.scrollBy({ left: dir * (ref.current?.clientWidth ?? 300), behavior: "smooth" });
+  return (
+    <div className="relative">
+      {arrows.left && (
+        <button
+          type="button"
+          aria-label="Cuộn về trước"
+          onClick={() => by(-1)}
+          className="absolute left-0 top-1/2 z-10 hidden h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-white text-xl text-slate-600 shadow-md ring-1 ring-slate-200 transition hover:bg-slate-50 sm:flex"
+        >
+          ‹
+        </button>
+      )}
+      <div ref={ref} onScroll={update} className={className}>
+        {children}
+      </div>
+      {arrows.right && (
+        <button
+          type="button"
+          aria-label="Cuộn tiếp"
+          onClick={() => by(1)}
+          className="absolute right-0 top-1/2 z-10 hidden h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-white text-xl text-slate-600 shadow-md ring-1 ring-slate-200 transition hover:bg-slate-50 sm:flex"
+        >
+          ›
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Popover chọn vị trí: định vị GPS hoặc nhập địa chỉ khác để kiểm tra. */
+function LocationPanel({
+  geoState,
+  locate,
+  addrQuery,
+  setAddrQuery,
+  addrResults,
+  addrSearching,
+  addrSearched,
+  searchAddress,
+  pickAddress,
+  onClose,
+  t,
+}: {
+  geoState: "idle" | "locating" | "ok" | "error";
+  locate: () => void;
+  addrQuery: string;
+  setAddrQuery: (v: string) => void;
+  addrResults: GeoResult[];
+  addrSearching: boolean;
+  addrSearched: boolean;
+  searchAddress: () => void;
+  pickAddress: (r: GeoResult) => void;
+  onClose: () => void;
+  t: (vi: string, vars?: Record<string, string | number>) => string;
+}) {
+  const [inputVal, setInputVal] = useState(addrQuery);
+  useEffect(() => {
+    const timer = setTimeout(() => setAddrQuery(inputVal), 500);
+    return () => clearTimeout(timer);
+  }, [inputVal, setAddrQuery]);
+
+  return (
+    <div
+      className="fixed inset-0 z-[2200] flex items-center justify-center bg-slate-900/50 p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-3 flex items-center justify-between">
+          <span className="text-base font-bold text-slate-800">{t("Chọn vị trí")}</span>
+          <button
+            onClick={onClose}
+            aria-label={t("Đóng")}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <button
+          onClick={locate}
+          disabled={geoState === "locating"}
+          className="flex w-full items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-3 text-left transition hover:border-emerald-400 hover:bg-emerald-100 disabled:opacity-60"
+        >
+          <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-emerald-600 text-white text-lg">
+            📍
+          </span>
+          <span className="min-w-0">
+            <span className="block text-sm font-semibold text-emerald-800">
+              {geoState === "locating" ? t("Đang định vị…") : t("Dùng vị trí hiện tại")}
+            </span>
+            <span className="block text-xs text-emerald-700/80">{t("Định vị GPS trên thiết bị của bạn")}</span>
+          </span>
+        </button>
+
+        {geoState === "error" && (
+          <p className="mt-1.5 px-1 text-xs text-rose-600">
+            {t("Trình duyệt đang chặn quyền vị trí. Cho phép vị trí rồi thử lại, hoặc nhập địa chỉ bên dưới.")}
+          </p>
+        )}
+
+        <div className="my-2.5 flex items-center gap-2 text-[11px] font-medium uppercase tracking-wide text-slate-400">
+          <span className="h-px flex-1 bg-slate-200" />
+          {t("hoặc nhập địa chỉ")}
+          <span className="h-px flex-1 bg-slate-200" />
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setAddrQuery(inputVal);
+            if (addrResults.length > 0) pickAddress(addrResults[0]);
+            else searchAddress();
+          }}
+          className="relative"
+        >
+          <input
+            value={inputVal}
+            onChange={(e) => setInputVal(e.target.value)}
+            autoFocus
+            placeholder={t("VD: 123 Lê Lợi, Quận 1, TP.HCM")}
+            className="w-full rounded-lg border border-slate-300 py-2 pl-3 pr-9 text-sm outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100"
+          />
+          {addrSearching && (
+            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">
+              {t("Đang tìm…")}
+            </span>
+          )}
+        </form>
+
+        {addrResults.length > 0 && (
+          <>
+            <p className="mt-2 px-1 text-[11px] font-medium uppercase tracking-wide text-slate-400">
+              {t("Bấm để chọn địa chỉ")}
+            </p>
+            <ul className="mt-1 max-h-56 space-y-0.5 overflow-y-auto">
+              {addrResults.map((r, i) => (
+                <li key={i}>
+                  <button
+                    onClick={() => pickAddress(r)}
+                    className="group flex w-full items-center gap-2 rounded-lg border border-transparent px-2 py-2 text-left text-sm transition hover:border-emerald-200 hover:bg-emerald-50"
+                  >
+                    <span className="mt-0.5 shrink-0 text-slate-400">📍</span>
+                    <span className="min-w-0 flex-1 text-slate-700">{r.label}</span>
+                    <svg
+                      className="shrink-0 text-slate-300 transition group-hover:text-emerald-600"
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+        {addrSearched && addrResults.length === 0 && !addrSearching && (
+          <p className="mt-2 px-1 text-xs text-slate-400">
+            {t("Không tìm thấy địa chỉ. Thử nhập rõ hơn (đường, quận, thành phố).")}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function Home() {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [source, setSource] = useState<string>("");
+  // Tăng mỗi khi nạp xong cửa hàng từ sheet → ép tính lại marker/khoảng cách.
+  const [storesReady, setStoresReady] = useState(0);
+  const [userLoc, setUserLoc] = useState<Loc>(null);
+  const [userAddr, setUserAddr] = useState<string>("");
+  // "Khu vực" (phường·quận) của vị trí đang chọn — khoá cho "bán chạy khu vực".
+  const [areaName, setAreaName] = useState<string>("");
+  // Mã quốc gia của vị trí đang chọn (vd "vn", "us") → suy ngôn ngữ giao diện.
+  const [country, setCountry] = useState<string>("");
+  // Vùng (tỉnh/thành VN, vd "vn-hcm") của vị trí đang chọn. Trống → chưa định vị / ngoài VN.
+  // Dùng để TẢI dữ liệu theo vùng (catalog ?region=) + siết bộ lọc cửa hàng theo tỉnh/thành.
+  const [region, setRegion] = useState<string>("");
+  const [geoState, setGeoState] = useState<"idle" | "locating" | "ok" | "error">("idle");
+  const [geoDismissed, setGeoDismissed] = useState(false);
+  const [locOpen, setLocOpen] = useState(false);
+  const [verOpen, setVerOpen] = useState(false);
+  const [expandedVer, setExpandedVer] = useState<string | null>(null);
+  const [expandedSubs, setExpandedSubs] = useState<Set<string>>(new Set());
+  const [addrQuery, setAddrQuery] = useState("");
+  const [addrResults, setAddrResults] = useState<GeoResult[]>([]);
+  const [addrSearching, setAddrSearching] = useState(false);
+  const [addrSearched, setAddrSearched] = useState(false);
+  const [query, setQuery] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  // Lọc 2 cấp: activeTep = TỆP (group, từ ô "Dịch vụ quanh đây") · activeCat = NGÀNH HÀNG
+  // (category, từ dãy chip). Chip ngành hàng chỉ hiện những ngành thuộc tệp đang chọn.
+  const [activeTep, setActiveTep] = useState<string | null>(null);
+  const [activeCat, setActiveCat] = useState<string | null>(null);
+  // Filter theo nhãn hàng (brand). Set khi URL = /nhan/<brand> hoặc click logo nhãn tài trợ.
+  const [activeBrand, setActiveBrand] = useState<string | null>(null);
+  // Filter theo CHUỖI cửa hàng (chain, vd "astrabean"). Set khi URL = /<chain-slug>.
+  // Chỉ hiện sản phẩm có offer ở chuỗi này — như "trang cửa hàng" của 1 chuỗi.
+  const [activeChain, setActiveChain] = useState<string | null>(null);
+  // Cửa hàng đang xem sản phẩm (mở từ pin trên bản đồ).
+  const [storeProducts, setStoreProducts] = useState<Store | null>(null);
+  // Ô dịch vụ vừa bấm — để làm nổi bật (highlight) khối được chọn.
+  const [activeService, setActiveService] = useState<string | null>(null);
+  // Lưới dịch vụ: cuộn ngang + nút mũi tên khi nhiều ô.
+  const svcScrollRef = useRef<HTMLDivElement>(null);
+  const [svcArrows, setSvcArrows] = useState({ left: false, right: false });
+  // Carousel "🔥 Giá hời quanh đây": cuộn ngang + nút mũi tên.
+  const dealScrollRef = useRef<HTMLDivElement>(null);
+  const [dealArrows, setDealArrows] = useState({ left: false, right: false });
+  // Carousel "Nhãn tài trợ - Nhãn phổ biến": cuộn ngang + nút mũi tên.
+  const sponsorScrollRef = useRef<HTMLDivElement>(null);
+  const [sponsorArrows, setSponsorArrows] = useState({ left: false, right: false });
+  const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<Product | null>(null);
+  // Album nhạc bản quyền đang mở (bấm album ở mục "Nhạc bản quyền" → xem danh sách bài).
+  const [albumProduct, setAlbumProduct] = useState<Product | null>(null);
+  const [sortBy, setSortBy] = useState<SortBy>("price");
+  const [radiusKm, setRadiusKm] = useState<number | null>(null);
+  const [dealsRadiusKm, setDealsRadiusKm] = useState<number | null>(null);
+  const [mobileView, setMobileView] = useState<MobileView>("list");
+  // Bản đồ dưới thanh search: mặc định ẩn, tự mở khi đã có vị trí (định vị / nhập địa chỉ).
+  const [mapOpen, setMapOpen] = useState(false);
+  const [hoverStore, setHoverStore] = useState<string | null>(null);
+  const [toast, setToast] = useState<string>("");
+  const [alertOpen, setAlertOpen] = useState(false);
+  const [contactOpen, setContactOpen] = useState(false);
+  // Form "Liên hệ dịch vụ - Affree": có 4 loại nhu cầu để route đúng team.
+  type ContactKind = "tu-van" | "hop-tac" | "b2b";
+  const [contactKind, setContactKind] = useState<ContactKind>("tu-van");
+  const [contactName, setContactName] = useState("");
+  const [contactPhone, setContactPhone] = useState("");
+  const [contactArea, setContactArea] = useState("");
+  const [contactEmail, setContactEmail] = useState("");
+  const [contactMsg, setContactMsg] = useState("");
+  const [contactConsent, setContactConsent] = useState(true);
+  const [contactSubmitting, setContactSubmitting] = useState(false);
+  const [contactError, setContactError] = useState("");
+  const [alertPhone, setAlertPhone] = useState("");
+  const [myAlert, setMyAlert] = useState<PriceAlert | null>(null);
+  const [viewCounts, setViewCounts] = useState<Record<string, number>>({});
+  const [purchaseCounts, setPurchaseCounts] = useState<Record<string, number>>({});
+  const [quickFilter, setQuickFilter] = useState<QuickFilter | null>(null);
+  const [expandedGroups] = useState<Set<string>>(new Set());
+  // Form "Vào mua" cho sản phẩm không có so sánh giá (chỉ 1 nguồn) → thu thông tin đặt mua.
+  const [buyProduct, setBuyProduct] = useState<Product | null>(null);
+  // Cửa hàng được chọn khi mở form mua từ popup bản đồ (để ghi đúng nơi mua).
+  const [buyStore, setBuyStore] = useState<Store | null>(null);
+  const [buyName, setBuyName] = useState("");
+  const [buyPhone, setBuyPhone] = useState("");
+  const [buyAddr, setBuyAddr] = useState("");
+  const [buyQty, setBuyQty] = useState(1);
+  const [buyNote, setBuyNote] = useState("");
+  const [buySubmitting, setBuySubmitting] = useState(false);
+  const [buyOffer, setBuyOffer] = useState<RankedOffer | null>(null);
+  const [expandedChains, setExpandedChains] = useState<Set<string>>(new Set());
+
+  // Giỏ hàng — mua nhiều sản phẩm từ nhiều cửa hàng cùng lúc.
+  const [cartItems, setCartItems] = useState<CartItem[]>([]);
+  const [cartOpen, setCartOpen] = useState(false);
+  // Increment mỗi khi addToCart → re-key icon/badge để restart animation.
+  const [cartBumpKey, setCartBumpKey] = useState(0);
+  const [infoProduct, setInfoProduct] = useState<Product | null>(null);
+  // Túi đang xem chi tiết — mở qua nút ⓘ trên thẻ túi để xem danh sách SP bên trong.
+  const [tuiInfo, setTuiInfo] = useState<Tui | null>(null);
+  // Map tên nhãn → màu nền chủ đạo (tự detect từ logo qua TrimmedLogo). Logo có nền màu
+  // đặc (vd Mencode vàng, Vinamilk xanh) sẽ paint card cùng màu → fill 100% khung.
+  const [sponsorFill, setSponsorFill] = useState<Record<string, string>>({});
+  // Override màu nền cho logo mà TrimmedLogo không bắt đúng.
+  // Beauty Republic: logo crest trên nền trắng → override gold + keyOutWhite (chỉ key pure-white).
+  // Alo Clean: gradient + decorative band ở mép giữa → override khớp 4 góc cho mượt.
+  const SPONSOR_FILL_OVERRIDES: Record<string, string> = {
+    "Beauty Republic": "#B78932",
+    "Alo Clean": "#DFB77D",
+  };
+  // Aspect ratio (w/h) sau trim — card width co theo để logo fill 100% chiều cao + ngang.
+  const [sponsorAspect, setSponsorAspect] = useState<Record<string, number>>({});
+
+  function addToCart(p: Product, offer?: RankedOffer) {
+    let ranked = offer ?? (catalog ? rankOffersForProduct(catalog, p, userLoc) : [])?.[0];
+    // Fallback: rankOffersForProduct bỏ qua offers khi store chưa đăng ký (nguồn online/food).
+    // Dùng trực tiếp offer từ catalog, tạo synthetic store từ storeId.
+    if (!ranked && catalog) {
+      const o = catalog.offers.find((o) => o.productId === p.id && o.inStock)
+        ?? catalog.offers.find((o) => o.productId === p.id);
+      if (o) {
+        const store = getStore(o.storeId) ?? {
+          id: o.storeId, chain: o.storeId, name: o.storeId,
+          address: "", website: o.productUrl ?? "", online: true,
+        } as Store;
+        ranked = { ...o, store, product: p, distanceKm: null };
+      }
+    }
+    if (!ranked) return;
+    setCartItems((prev) => {
+      const idx = prev.findIndex(
+        (i) => i.product.id === p.id && i.offer.store.id === ranked.store.id,
+      );
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], qty: next[idx].qty + 1 };
+        return next;
+      }
+      return [...prev, { product: p, offer: ranked, qty: 1 }];
+    });
+    setCartBumpKey((k) => k + 1);
+  }
+
+  // "Mua cả túi": thêm mọi SP thành viên của túi vào giỏ (SP nào chưa có trong catalog thì bỏ qua).
+  function addTuiToCart(tui: import("@/lib/types").Tui) {
+    if (!catalog) return;
+    let added = 0;
+    for (const it of tui.items) {
+      const p = catalog.products.find((x) => x.id === it.productId);
+      if (p) { addToCart(p); added++; }
+    }
+    setCartOpen(true);
+    if (added < tui.items.length) {
+      setToast(t("Đã thêm {n}/{m} món của túi (vài món chưa có trong kho)", { n: added, m: tui.items.length }));
+      setTimeout(() => setToast(""), 3500);
+    }
+  }
+
+  function updateCartQty(productId: string, storeId: string, qty: number) {
+    setCartItems((prev) =>
+      prev.map((i) =>
+        i.product.id === productId && i.offer.store.id === storeId ? { ...i, qty } : i,
+      ),
+    );
+  }
+
+  function removeFromCart(productId: string, storeId: string) {
+    setCartItems((prev) =>
+      prev.filter((i) => !(i.product.id === productId && i.offer.store.id === storeId)),
+    );
+  }
+
+  function cartQtyFor(productId: string) {
+    return cartItems.filter((i) => i.product.id === productId).reduce((s, i) => s + i.qty, 0);
+  }
+
+  function decrementCart(productId: string) {
+    setCartItems((prev) => {
+      const idx = prev.findIndex((i) => i.product.id === productId);
+      if (idx < 0) return prev;
+      const item = prev[idx];
+      if (item.qty <= 1) return prev.filter((_, i) => i !== idx);
+      const next = [...prev];
+      next[idx] = { ...next[idx], qty: item.qty - 1 };
+      return next;
+    });
+  }
+
+  function setCartQtyFor(productId: string, qty: number) {
+    if (qty <= 0) {
+      setCartItems((prev) => prev.filter((i) => i.product.id !== productId));
+      return;
+    }
+    setCartItems((prev) => {
+      const idx = prev.findIndex((i) => i.product.id === productId);
+      if (idx < 0) return prev;
+      const next = [...prev];
+      next[idx] = { ...next[idx], qty };
+      return next;
+    });
+  }
+
+  function upsertCartQty(p: Product, qty: number) {
+    if (qty <= 0) {
+      setCartItems((prev) => prev.filter((i) => i.product.id !== p.id));
+      return;
+    }
+    const best = (catalog ? rankOffersForProduct(catalog, p, userLoc) : [])[0];
+    if (!best) return;
+    setCartItems((prev) => {
+      const idx = prev.findIndex((i) => i.product.id === p.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], qty };
+        return next;
+      }
+      return [...prev, { product: p, offer: best, qty }];
+    });
+  }
+
+  // Ngôn ngữ giao diện suy theo quốc gia của vị trí: VN/chưa biết → vi, Mỹ (và nước khác) → en.
+  const lang: Lang = langForCountry(country);
+  // Hàm dịch ngắn gọn: t("chuỗi VN", { biến }). Thiếu bản dịch → giữ tiếng Việt.
+  const t = (vi: string, vars?: Record<string, string | number>) => tr(lang, vi, vars);
+
+  // Session "Đồ ăn" đổi tên theo BỮA trong ngày (giờ ĐỊA PHƯƠNG nơi đang xem).
+  // Tính giờ ở client (useEffect) để tránh lệch SSR/hydration; trước khi tính xong → null (giữ "Đồ ăn").
+  const [mealHour, setMealHour] = useState<number | null>(null);
+  useEffect(() => {
+    const pick = () => {
+      let hour: number;
+      if (userLoc && Number.isFinite(userLoc.lng)) {
+        // Giờ ƯỚC LƯỢNG tại VỊ TRÍ đang xem theo kinh độ (15° ≈ 1 giờ), KHÔNG theo giờ máy →
+        // đứng ở VN xem cửa hàng Canada vẫn ra giờ Canada. Sai số ~1h khi nơi đó có giờ mùa
+        // hè (DST), chấp nhận được vì mỗi bữa rộng ~6 tiếng.
+        const now = new Date();
+        const utcH = now.getUTCHours() + now.getUTCMinutes() / 60;
+        const offset = Math.round(userLoc.lng / 15);
+        hour = (((utcH + offset) % 24) + 24) % 24;
+      } else {
+        hour = new Date().getHours(); // chưa định vị → tạm dùng giờ thiết bị
+      }
+      setMealHour(Math.floor(hour));
+    };
+    pick();
+    // cập nhật lại nếu user để tab mở qua mốc đổi bữa (kiểm mỗi 5 phút)
+    const id = setInterval(pick, 5 * 60 * 1000);
+    return () => clearInterval(id);
+  }, [userLoc]);
+  // Ưu tiên khung giờ từ Google Sheet (tab "Khung giờ bữa ăn"); trống → mặc định trong code.
+  const activeMealWindows = catalog?.mealWindows?.length ? catalog.mealWindows : MEAL_WINDOWS;
+  const mealWin = mealHour == null ? null : pickMealWindow(mealHour, activeMealWindows);
+  // Ở nước ngoài: ưu tiên cột "Tên tiếng Anh" của sheet; không có → tra EN_DICT qua t().
+  const mealTitle = mealWin ? (lang === "en" && mealWin.en ? mealWin.en : t(mealWin.label)) : null;
+  // Có phải session "Đồ ăn" không (để thay tên theo bữa). So khớp NFC, không phân biệt hoa thường.
+  const isFoodGroup = (name?: string | null) => /^đồ ăn$/i.test((name ?? "").normalize("NFC").trim());
+  // Khu "Nhạc bản quyền" (hoặc tệp có chữ "nhạc") → gắn icon nốt nhạc + animation nhảy múa.
+  const isMusicGroup = (name?: string | null) => /nh[aạ]c/i.test((name ?? "").normalize("NFC"));
+
+  // Tách giá trị tìm kiếm "trễ" khỏi ô nhập: gõ phím cập nhật input tức thì, còn việc
+  // lọc/xếp hạng (nặng khi data lớn) chạy ở mức ưu tiên thấp → không giật khi gõ.
+  const deferredQuery = useDeferredValue(query);
+
+  // Đo chiều cao header để ô tìm kiếm dính ngay bên dưới khi cuộn (không cần số cố định).
+  const headerRef = useRef<HTMLElement>(null);
+  const [headerH, setHeaderH] = useState(0);
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const measure = () => setHeaderH(el.offsetHeight);
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    measure();
+    // Dự phòng: ResizeObserver đôi khi không bắt thay đổi chiều cao do resize cửa sổ
+    // (tagline xuống dòng) → lắng nghe luôn 'resize' để headerH luôn khớp chiều cao thật.
+    window.addEventListener("resize", measure);
+    return () => { ro.disconnect(); window.removeEventListener("resize", measure); };
+    // Phụ thuộc `catalog`: lần mount đầu catalog=null → trả spinner, <header> CHƯA render
+    // (headerRef.current=null → effect bail, headerH kẹt 0). Khi catalog load xong header mới
+    // mount → chạy lại để đo đúng chiều cao (tránh overlay cửa hàng bị header che lên logo).
+  }, [catalog]);
+
+  // Đọc lượt xem + lượt mua từ localStorage (chỉ chạy ở client) để xếp "phổ biến / bán chạy".
+  useEffect(() => {
+    setViewCounts(getViewCounts());
+    const cnt: Record<string, number> = {};
+    for (const r of getPurchases()) cnt[r.productId] = (cnt[r.productId] ?? 0) + (r.qty || 1);
+    setPurchaseCounts(cnt);
+  }, []);
+
+  // Khôi phục vị trí đã chọn lần trước (để F5 không bị mất định vị).
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem("gqd_loc");
+      if (!raw) return;
+      const saved = JSON.parse(raw) as { loc: Loc; addr?: string; area?: string; country?: string; region?: string };
+      if (saved?.loc && typeof saved.loc.lat === "number" && typeof saved.loc.lng === "number") {
+        setUserLoc(saved.loc);
+        setUserAddr(saved.addr || "Vị trí đã lưu");
+        setAreaName(saved.area || "");
+        setCountry(saved.country || "");
+        // Vùng đã lưu, hoặc suy lại từ toạ độ để bản cũ (chưa có region) vẫn scope đúng.
+        setRegion(saved.region || regionFromLatLng(saved.loc.lat, saved.loc.lng) || "");
+        setGeoState("ok");
+      }
+    } catch {
+      // bỏ qua nếu dữ liệu hỏng
+    }
+  }, []);
+
+  // Lưu lại vị trí mỗi khi thay đổi để giữ qua lần tải trang sau.
+  useEffect(() => {
+    if (!userLoc) return;
+    try {
+      localStorage.setItem(
+        "gqd_loc",
+        JSON.stringify({ loc: userLoc, addr: userAddr, area: areaName, country, region })
+      );
+    } catch {
+      // bỏ qua nếu localStorage không khả dụng
+    }
+  }, [userLoc, userAddr, areaName, country, region]);
+
+  // Mở chi tiết 1 sản phẩm: chọn nó + ghi nhận lượt xem (cho sắp xếp "phổ biến").
+  function openProduct(p: Product) {
+    if (isMusicAlbum(p)) { setAlbumProduct(p); recordView(p.id); setViewCounts(getViewCounts()); return; }
+    setSelected(p);
+    recordView(p.id);
+    setViewCounts(getViewCounts());
+  }
+
+  // Tải catalog theo kiểu stale-while-revalidate: reload hiện NGAY bản cache trong
+  // localStorage (bỏ qua spinner ~3s), rồi revalidate nền để cập nhật giá mới.
+  useEffect(() => {
+    const apply = (d: { products: Product[]; offers: Offer[]; groups?: unknown; danhMucGroups?: unknown; priorities?: unknown; sponsors?: unknown; tui?: unknown; mealWindows?: unknown; source?: string }) => {
+      setCatalog({ products: d.products, offers: d.offers, groups: d.groups, danhMucGroups: d.danhMucGroups, priorities: d.priorities, sponsors: d.sponsors, tui: d.tui, mealWindows: d.mealWindows } as Catalog);
+      if (d.source) setSource(d.source);
+    };
+    // Cache + URL theo VÙNG: mỗi tỉnh/thành 1 bản cache riêng. Trống → toàn bộ (chưa định vị).
+    const cacheKey = region ? `gqd_catalog_v1_${region}` : "gqd_catalog_v1";
+    const url = region ? `/api/catalog?region=${encodeURIComponent(region)}` : "/api/catalog";
+    // 1) Hydrate tức thì từ cache (nếu có) → không chờ network khi reload.
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) apply(JSON.parse(cached));
+    } catch {
+      // cache hỏng/không khả dụng → bỏ qua, chờ fetch bên dưới
+    }
+    // 2) Luôn revalidate nền: lấy bản mới (đã lọc theo vùng ở server), cập nhật state + ghi cache.
+    fetch(url)
+      .then((r) => r.json())
+      .then((d) => {
+        apply(d);
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify(d));
+        } catch {
+          // vượt quota → bỏ cache, không ảnh hưởng hiển thị
+        }
+      })
+      .catch(() => setCatalog((prev) => prev ?? { products: [], offers: [] }));
+  }, [region]);
+
+  // URL → state (chạy 1 lần sau khi catalog nạp). Slug helpers ánh xạ tên-không-dấu về brand/cat/sản phẩm gốc.
+  const pathname = usePathname();
+  const router = useRouter();
+  const [urlSynced, setUrlSynced] = useState(false);
+  useEffect(() => {
+    if (!catalog || urlSynced) return;
+    const segs = (pathname || "/").split("/").filter(Boolean);
+    if (segs.length === 0) { setUrlSynced(true); return; }
+    if (segs[0] === "p" && segs[1]) {
+      const p = findProductBySlug(catalog, decodeURIComponent(segs[1]));
+      if (p) setSelected(p);
+    } else if (segs[0] === "nhan" && segs[1]) {
+      const raw = decodeURIComponent(segs[1]);
+      let brand = findBrandBySlug(catalog, raw);
+      // Sponsor (vd "Xmen") có thể không phải brand của bất kỳ sản phẩm nào — fallback theo
+      // catalog.sponsors để filter view vẫn mở được dù không có sản phẩm match.
+      if (!brand && catalog.sponsors) {
+        const sp = catalog.sponsors.find((s) => slugify(s.name) === slugify(raw));
+        if (sp) brand = sp.name;
+      }
+      if (brand) setActiveBrand(brand);
+      if (segs[2]) {
+        const cat = findCategoryBySlug(catalog, decodeURIComponent(segs[2]));
+        if (cat) setActiveCat(cat);
+      }
+    } else if (segs[0] === "nganh" && segs[1]) {
+      // /nganh/<slug> — slug có thể là TỆP (group, từ tab "tệp") hoặc CATEGORY (product.category).
+      // Ưu tiên tệp vì đó là cấp nhóm cha (Đồ ăn, Đồ uống, Trang sức…) thường được click từ tile.
+      const slug = decodeURIComponent(segs[1]);
+      const tep = findGroupBySlug(catalog, slug);
+      if (tep) {
+        setActiveTep(tep);
+      } else {
+        const cat = findCategoryBySlug(catalog, slug);
+        if (cat) setActiveCat(cat);
+      }
+    } else {
+      // Fallback URL ngắn (không prefix). Hỗ trợ 1–3 segment:
+      //   /<slug>                         → thử brand → tệp → category → product
+      //   /<tep>/<brand>                  → tệp + brand
+      //   /<tep>/<brand>/<cat>            → tệp + brand + category
+      // Mỗi segment tự slugify ở find helper nên URL có chữ hoa / có dấu vẫn match.
+      const decoded = segs.map((s) => decodeURIComponent(s));
+      if (decoded.length === 1) {
+        const slug = decoded[0];
+        // Thứ tự: CHAIN trước (vd /astrabean = trang chuỗi) → brand → tệp → category → product.
+        // Chain ưu tiên vì key chuỗi (astrabean/shopee/bhx…) là định danh cố định, ít trùng;
+        // nếu để brand match trước, một brand cùng tên (vd "Astra Bean") sẽ ăn trước và
+        // hiện 0 sản phẩm thay vì mở đúng trang chuỗi.
+        const chain = findChainBySlug(slug);
+        if (chain) {
+          setActiveChain(chain);
+        } else {
+          const brand = findBrandBySlug(catalog, slug);
+          if (brand) {
+            setActiveBrand(brand);
+          } else {
+            const tep = findGroupBySlug(catalog, slug);
+            if (tep) {
+              setActiveTep(tep);
+            } else {
+              const cat = findCategoryBySlug(catalog, slug);
+              if (cat) {
+                setActiveCat(cat);
+              } else {
+                const p = findProductBySlug(catalog, slug);
+                if (p) setSelected(p);
+              }
+            }
+          }
+        }
+      } else if (decoded.length >= 2) {
+        const tep = findGroupBySlug(catalog, decoded[0]);
+        const brand = findBrandBySlug(catalog, decoded[1]);
+        if (tep) setActiveTep(tep);
+        if (brand) setActiveBrand(brand);
+        if (decoded[2]) {
+          const cat = findCategoryBySlug(catalog, decoded[2]);
+          if (cat) setActiveCat(cat);
+        }
+      }
+    }
+    setUrlSynced(true);
+  }, [catalog, pathname, urlSynced]);
+
+  // state → document.title. Khi user mở trang chuỗi / nhãn / danh mục / sản phẩm,
+  // tab trình duyệt hiển thị TÊN tương ứng (vd "Astrabean · Affree") thay vì title chung.
+  useEffect(() => {
+    const BASE = "Affree — Kết nối mua bán, không thu phí · Tìm gì cũng có, giá hời quanh đây";
+    let name = "";
+    if (selected) name = productLabel(lang, selected.name);
+    else if (activeChain) name = `${chainLabel(activeChain)} · ${t("Cửa hàng")}`;
+    else if (activeBrand && activeCat) name = `${activeBrand} · ${prettyCat(catLabel(lang, activeCat))}`;
+    else if (activeBrand) name = `${activeBrand} · ${t("Nhãn hàng")}`;
+    else if (activeCat) name = prettyCat(catLabel(lang, activeCat));
+    else if (activeTep) name = isFoodGroup(activeTep) && mealTitle ? mealTitle : prettyCat(catLabel(lang, activeTep));
+    else if (query.trim()) name = `${t("Tìm kiếm")}: ${query.trim()}`;
+    document.title = name ? `${name} · Affree` : BASE;
+  }, [selected, activeChain, activeBrand, activeCat, activeTep, query, t]);
+
+  // state → URL. Sau khi đã sync ban đầu, mỗi khi selected/activeTep/activeBrand/activeCat đổi → URL mới.
+  // Hỗ trợ cả URL ngắn `/<slug>`: nếu pathname hiện tại đã là dạng ngắn HOẶC canonical
+  // tương ứng với state, KHÔNG rewrite — giữ nguyên cho user copy URL ngắn đẹp.
+  useEffect(() => {
+    if (!urlSynced) return;
+    let url = "/";
+    let shortUrl: string | null = null;
+    if (selected) {
+      const s = slugify(selected.id || selected.name);
+      url = `/p/${s}`;
+      shortUrl = `/${s}`;
+    } else if (activeTep && activeBrand && activeCat) {
+      // Combo 3 cấp chỉ có dạng ngắn /tep/brand/cat (không có canonical).
+      url = `/${slugify(activeTep)}/${slugify(activeBrand)}/${slugify(activeCat)}`;
+    } else if (activeTep && activeBrand) {
+      url = `/${slugify(activeTep)}/${slugify(activeBrand)}`;
+    } else if (activeBrand && activeCat) {
+      url = `/nhan/${slugify(activeBrand)}/${slugify(activeCat)}`;
+    } else if (activeBrand) {
+      const s = slugify(activeBrand);
+      url = `/nhan/${s}`;
+      shortUrl = `/${s}`;
+    } else if (activeTep) {
+      const s = slugify(activeTep);
+      url = `/nganh/${s}`;
+      shortUrl = `/${s}`;
+    } else if (activeCat) {
+      const s = slugify(activeCat);
+      url = `/nganh/${s}`;
+      shortUrl = `/${s}`;
+    } else if (activeChain) {
+      // Trang chuỗi: chỉ có dạng ngắn /<chain-slug>.
+      url = `/${slugify(activeChain)}`;
+    }
+    if (pathname !== url && pathname !== shortUrl) router.replace(url, { scroll: false });
+  }, [urlSynced, selected, activeTep, activeBrand, activeCat, activeChain, pathname, router]);
+
+  // Nạp cửa hàng vật lý + toạ độ từ tab "stores" (Google Sheet). Lỗi → giữ STORES tĩnh.
+  // Stale-while-revalidate giống catalog: dùng cache localStorage trước, refresh nền.
+  useEffect(() => {
+    const applyStores = (stores?: Store[]) => {
+      if (stores?.length) {
+        setDynamicStores(stores);
+        setStoresReady((v) => v + 1);
+      }
+    };
+    try {
+      const cached = localStorage.getItem("gqd_stores_v1");
+      if (cached) applyStores(JSON.parse(cached));
+    } catch {
+      // bỏ qua cache hỏng
+    }
+    fetch("/api/stores")
+      .then((r) => r.json())
+      .then((d: { stores?: Store[] }) => {
+        applyStores(d.stores);
+        if (d.stores?.length) {
+          try {
+            localStorage.setItem("gqd_stores_v1", JSON.stringify(d.stores));
+          } catch {
+            // vượt quota → bỏ cache
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Tự tìm địa chỉ khi gõ (debounce 400ms) — không cần bấm "Tìm".
+  useEffect(() => {
+    const q = addrQuery.trim();
+    if (q.length < 3) {
+      setAddrResults([]);
+      setAddrSearched(false);
+      setAddrSearching(false);
+      return;
+    }
+    setAddrSearching(true);
+    let cancelled = false;
+    forwardGeocode(q).then((results) => {
+      if (cancelled) return;
+      setAddrResults(results);
+      setAddrSearching(false);
+      setAddrSearched(true);
+    });
+    return () => { cancelled = true; setAddrSearching(false); };
+  }, [addrQuery]);
+
+  // Khi mở chi tiết sản phẩm hoặc quay lại danh sách → cuộn lên đầu trang + nạp lại
+  // trạng thái đăng ký báo giá (đã đăng ký món này trên thiết bị chưa).
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    setAlertOpen(false);
+    setMyAlert(selected ? getAlertForProduct(selected.id) : null);
+  }, [selected]);
+
+  // Chuyển trang phân trang → cuộn lên đầu để xem từ sản phẩm đầu tiên.
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, [page]);
+
+  // Khoá cuộn nền khi có popup mở: giữ nguyên vị trí cuộn bằng position:fixed
+  // (chạy cả iOS Safari lẫn desktop) → lướt trong popup thì nền KHÔNG di chuyển.
+  const anyModalOpen =
+    locOpen || verOpen || alertOpen || contactOpen || cartOpen || !!infoProduct || !!buyProduct || !!buyOffer;
+  useEffect(() => {
+    if (!anyModalOpen) return;
+    const scrollY = window.scrollY;
+    const body = document.body;
+    const prev = {
+      position: body.style.position,
+      top: body.style.top,
+      left: body.style.left,
+      right: body.style.right,
+      width: body.style.width,
+      overflow: body.style.overflow,
+    };
+    body.style.position = "fixed";
+    body.style.top = `-${scrollY}px`;
+    body.style.left = "0";
+    body.style.right = "0";
+    body.style.width = "100%";
+    body.style.overflow = "hidden";
+    return () => {
+      body.style.position = prev.position;
+      body.style.top = prev.top;
+      body.style.left = prev.left;
+      body.style.right = prev.right;
+      body.style.width = prev.width;
+      body.style.overflow = prev.overflow;
+      window.scrollTo(0, scrollY);
+    };
+  }, [anyModalOpen]);
+
+  // Nút "lên đầu trang": chỉ hiện khi đã kéo xuống đủ xa.
+  const [showTop, setShowTop] = useState(false);
+  useEffect(() => {
+    const onScroll = () => setShowTop(window.scrollY > 400);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  function locate() {
+    if (!navigator.geolocation) {
+      setGeoState("error");
+      setToast(t("Trình duyệt không hỗ trợ định vị. Hãy nhập địa chỉ."));
+      setTimeout(() => setToast(""), 4000);
+      return;
+    }
+    setGeoState("locating");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        setUserLoc({ lat, lng });
+        setUserAddr(t("Vị trí hiện tại"));
+        setAreaName("");
+        setGeoState("ok");
+        setLocOpen(false);
+        setMapOpen(true); // có vị trí → mở bản đồ dưới search
+        setToast(t("Đã cập nhật vị trí hiện tại"));
+        setTimeout(() => setToast(""), 3000);
+        reverseGeocode(lat, lng).then((r) => {
+          if (r.label) setUserAddr(r.label);
+          if (r.area) setAreaName(r.area);
+          setCountry(r.cc);
+          setRegion(computeUserRegion(lat, lng, r.cc, r.label, r.area));
+        });
+      },
+      (err) => {
+        setGeoState("error");
+        setToast(
+          err.code === err.PERMISSION_DENIED
+            ? t("Trình duyệt đang chặn quyền vị trí. Mở khoá định vị cho trang hoặc nhập địa chỉ bên dưới.")
+            : t("Không lấy được vị trí GPS. Hãy thử lại hoặc nhập địa chỉ.")
+        );
+        setTimeout(() => setToast(""), 5000);
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+    );
+  }
+
+  async function searchAddress() {
+    const q = addrQuery.trim();
+    if (q.length < 3) return;
+    setAddrSearching(true);
+    setAddrSearched(false);
+    const results = await forwardGeocode(q);
+    setAddrResults(results);
+    setAddrSearching(false);
+    setAddrSearched(true);
+  }
+
+  function pickAddress(r: GeoResult) {
+    setUserLoc({ lat: r.lat, lng: r.lng });
+    setUserAddr(r.label);
+    setAreaName(r.area || "");
+    setCountry(r.cc || "");
+    setRegion(computeUserRegion(r.lat, r.lng, r.cc || "", r.label, r.area));
+    setGeoState("ok");
+    setLocOpen(false);
+    setMapOpen(true); // có vị trí → mở bản đồ dưới search
+    setAddrResults([]);
+    setAddrSearched(false);
+    setAddrQuery("");
+    setToast(
+      tr(langForCountry(r.cc), "Đang xem giá quanh: {area}", {
+        area: r.label.split(",").slice(0, 2).join(","),
+      })
+    );
+    setTimeout(() => setToast(""), 3500);
+  }
+
+  const priceStats = useMemo(() => {
+    const m = new Map<string, { min: number; max: number; stores: number; outOfStock: boolean; currency: string; soleSource: string; soleUrl: string }>();
+    if (!catalog) return m;
+    for (const p of catalog.products) {
+      const priced = catalog.offers.filter((o) => o.productId === p.id && o.price > 0);
+      const inStock = priced.filter((o) => o.inStock);
+      if (!inStock.length) {
+        // Có giá nhưng tất cả điểm bán đều hết hàng → đánh dấu "hết hàng" (khác "chưa có giá").
+        m.set(p.id, { min: 0, max: 0, stores: 0, outOfStock: priced.length > 0, currency: storeCurrency(priced[0]?.storeId), soleSource: "", soleUrl: "" });
+        continue;
+      }
+      const prices = inStock.map((o) => o.price);
+      const minPrice = Math.min(...prices);
+      const storeIds = [...new Set(inStock.map((o) => o.storeId))];
+      // #17: chỉ 1 nơi bán → đại diện bằng offer rẻ nhất còn hàng (để lấy tên nguồn + link đặt hàng).
+      const sole = storeIds.length === 1 ? (inStock.find((o) => o.price === minPrice) ?? inStock[0]) : null;
+      m.set(p.id, {
+        min: minPrice,
+        max: Math.max(...prices),
+        stores: storeIds.length,
+        outOfStock: false,
+        // Tiền tệ của sản phẩm = tiền tệ cửa hàng bán (mỗi sản phẩm chỉ bán ở 1 hệ tiền tệ).
+        currency: storeCurrency(inStock[0].storeId),
+        // Tên NGUỒN bán: cửa hàng vật lý → nhãn chuỗi; nguồn online (storeId là mã như THXL/TDAT) → dùng mã đó.
+        soleSource: sole ? chainLabel(getStore(sole.storeId)?.chain ?? sole.storeId) : "",
+        // Link vào TRANG CHỦ web nguồn (origin), không dùng link sâu từng sản phẩm.
+        soleUrl: sole ? (homepageOf(sole.productUrl) || homepageOf(getStore(sole.storeId)?.website)) : "",
+      });
+    }
+    return m;
+  }, [catalog]);
+
+  // Lọc sản phẩm theo QUỐC GIA của user:
+  //  - Sản phẩm có offer ở cửa hàng vật lý trong cùng country → hiện.
+  //  - Sản phẩm có offer ở nguồn online (store.online=true) → hiện ở MỌI country.
+  //  - User chưa có country (chưa định vị) → hiện tất cả (không lọc).
+  const visibleProductIds = useMemo(() => {
+    if (!catalog) return null as Set<string> | null;
+    const cc = (country || "").toLowerCase();
+    if (!cc) return null; // chưa biết country → không lọc
+    const ok = new Set<string>();
+    for (const o of catalog.offers) {
+      const st = getStore(o.storeId);
+      // Store không tra được → coi như cross-country (online), hiện ở mọi quốc gia.
+      if (!st) { ok.add(o.productId); continue; }
+      const sc = storeCountryCode(st);
+      // Hiện nếu: nguồn online, không xác định được country (bbox), hoặc trùng country user.
+      if (st.online || sc === undefined || sc === cc) ok.add(o.productId);
+      // Chỉ FILTER nếu store có country xác định KHÁC user — nhưng product vẫn hiện nếu
+      // 1 offer khác của nó qua được điều kiện trên.
+    }
+    return ok;
+  }, [catalog, country]);
+
+  const passCountry = useCallback((id: string) => !visibleProductIds || visibleProductIds.has(id), [visibleProductIds]);
+
+  // Giá trung bình (min/sản phẩm) theo từng nhóm danh mục → để xác định "giá hời" = rẻ hơn mặt bằng.
+  const groupAvgMin = useMemo(() => {
+    const sum = new Map<string, { total: number; n: number }>();
+    if (!catalog) return new Map<string, number>();
+    for (const p of catalog.products) {
+      const s = priceStats.get(p.id);
+      if (!s || s.min <= 0) continue;
+      const g = categoryGroup(p);
+      const cur = sum.get(g) ?? { total: 0, n: 0 };
+      cur.total += s.min;
+      cur.n += 1;
+      sum.set(g, cur);
+    }
+    const avg = new Map<string, number>();
+    sum.forEach((v, k) => avg.set(k, v.total / v.n));
+    return avg;
+  }, [catalog, priceStats]);
+
+  const matches = useMemo(() => {
+    if (!catalog) return [];
+    let list = searchProductsRanked(catalog, deferredQuery);
+    // Lọc theo COUNTRY (cửa hàng cùng quốc gia hoặc nguồn online).
+    // Khi đang mở "trang cửa hàng" của 1 CHUỖI (vd /astrabean) → KHÔNG lọc country: user
+    // muốn xem chuỗi đó dù chuỗi nằm ở quốc gia khác mình.
+    if (!activeChain) list = list.filter((p) => passCountry(p.id));
+    // Lọc 2 cấp lồng nhau: trước theo TỆP (group), rồi theo NGÀNH HÀNG (category) bên trong.
+    if (activeTep) list = list.filter((p) => (p.groups && p.groups.includes(activeTep)) || categoryGroup(p) === activeTep);
+    if (activeCat) list = list.filter((p) => (p.category || "").trim() === activeCat);
+    if (activeBrand) list = list.filter((p) => (p.brand || "").trim() === activeBrand);
+    if (activeChain) {
+      // Sản phẩm thuộc CHUỖI/NGUỒN nếu có offer ở 1 cửa hàng có nguồn === activeChain.
+      // Dùng sourceKeyOf để khớp cả nguồn online chỉ có mã (THXL, TDAT…).
+      const idsAtChain = new Set<string>();
+      for (const o of catalog.offers) {
+        if (sourceKeyOf(o.storeId) === activeChain) idsAtChain.add(o.productId);
+      }
+      list = list.filter((p) => idsAtChain.has(p.id));
+    }
+    return list;
+  }, [catalog, deferredQuery, activeTep, activeCat, activeBrand, activeChain, passCountry]);
+
+  // % tiết kiệm nếu mua đúng chỗ rẻ nhất (chênh lệch giữa các điểm bán).
+  const dealScore = (id: string) => {
+    const s = priceStats.get(id);
+    if (!s || s.stores < 2 || s.max <= s.min) return 0;
+    return (s.max - s.min) / s.max;
+  };
+  // "🔥 Giá hời quanh đây": các sản phẩm có chênh lệch giá giữa các nơi cao nhất — mua đúng chỗ
+  // rẻ nhất là lời nhiều nhất. now = giá rẻ nhất, was = giá cao nhất, save = chênh lệch.
+  // Chỉ lấy sp có ≥2 nơi bán còn hàng và chênh ≥5% (mới đáng gọi là "giá hời").
+  const areaDeals = useMemo(() => {
+    if (!catalog) return [] as {
+      product: Product; now: number; was: number; save: number; disc: number; currency: string; storeName: string; km: number | null;
+    }[];
+    const storeById = new Map(getStores().map((s) => [s.id, s]));
+    const rows = [];
+    // #9: khi đang tìm kiếm → "Giá hời" chỉ gợi ý trong KẾT QUẢ liên quan (tham khảo Grab);
+    // không tìm → quét toàn bộ catalog như cũ.
+    const base = deferredQuery.trim() ? matches : catalog.products;
+    for (const p of base) {
+      if (!passCountry(p.id)) continue;
+      const s = priceStats.get(p.id);
+      if (!s || s.outOfStock) continue;
+      // Ưu tiên % khuyến mãi từ SHEET (p.discountPct + p.listedPrice) — áp dụng cho cả
+      // sản phẩm 1 nơi bán. Fallback so giá max/min giữa nhiều nơi nếu sheet không khai báo.
+      // CHỈ nhận sp có discountPct khai báo tường minh trong sheet "giam_gia" (1sZTv) —
+      // không tự suy từ max/min giữa nơi bán. Sheet là single source of truth cho mục này.
+      if (!p.discountPct || p.discountPct <= 0) continue;
+      const disc = p.discountPct;
+      const now = s.min;
+      const was = p.listedPrice && p.listedPrice > now ? p.listedPrice : Math.round(now / (1 - disc));
+      if (disc < 0.05) continue;
+      // Điểm bán còn hàng ở GIÁ THẤP NHẤT (min). Nếu đã định vị → chọn nơi giá thấp nhất
+      // GẦN nhất; ghi lại khoảng cách để vừa "ưu tiên giá thấp nhất" vừa "ưu tiên gần nhất".
+      let bestStore: Store | undefined;
+      let bestKm: number | null = null;
+      for (const o of catalog.offers) {
+        if (o.productId !== p.id || !o.inStock || o.price !== s.min) continue;
+        const st = storeById.get(o.storeId);
+        const km =
+          userLoc && st?.lat != null && st?.lng != null
+            ? distanceKm(userLoc, { lat: st.lat, lng: st.lng })
+            : null;
+        if (!bestStore || (km != null && (bestKm == null || km < bestKm))) {
+          bestStore = st;
+          bestKm = km;
+        }
+      }
+      if (userLoc && dealsRadiusKm != null && bestKm != null && bestKm > dealsRadiusKm) continue;
+      rows.push({
+        product: p,
+        now,
+        was,
+        save: was - now,
+        disc,
+        currency: s.currency,
+        storeName: bestStore?.name ?? "",
+        km: bestKm,
+      });
+    }
+    // Đã định vị → xếp theo điểm gộp "rẻ + gần" (giá hời cao và càng gần càng tốt);
+    // chưa định vị → chỉ theo mức giá hời như cũ.
+    if (userLoc) {
+      const score = (r: { disc: number; km: number | null }) =>
+        r.disc / (1 + (r.km ?? 8) / 2);
+      rows.sort((a, b) => score(b) - score(a));
+    } else {
+      rows.sort((a, b) => b.disc - a.disc);
+    }
+    // Phân bổ đều cho các TỆP (group): mỗi vòng nhặt 1 sản phẩm có % khuyến mãi cao nhất
+    // từ mỗi tệp → lặp tới khi đủ 20 hoặc hết. Nhờ vậy mỗi tệp (Đồ ăn, Đồ uống, Nhà cửa,
+    // Chăm sóc cá nhân, Trang sức…) đều có ít nhất 1 đại diện thay vì 1 tệp lấn át hết.
+    const byCategory = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const tep = categoryGroup(r.product) || "Khác";
+      if (!byCategory.has(tep)) byCategory.set(tep, []);
+      byCategory.get(tep)!.push(r);
+    }
+    const cats = [...byCategory.keys()];
+    const balanced: typeof rows = [];
+    let round = 0;
+    while (balanced.length < 20) {
+      let added = false;
+      for (const cat of cats) {
+        const list = byCategory.get(cat)!;
+        if (round < list.length) {
+          balanced.push(list[round]);
+          added = true;
+          if (balanced.length >= 20) break;
+        }
+      }
+      if (!added) break;
+      round++;
+    }
+    // Sau khi đã đảm bảo phân bổ đều, sắp lại theo % giảm giá LỚN NHẤT trước.
+    balanced.sort((a, b) => b.disc - a.disc);
+    return balanced;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog, priceStats, userLoc, storesReady, matches, deferredQuery, dealsRadiusKm]);
+
+  // Dãy chip lọc theo NGÀNH HÀNG (cột "category" trong sheet, vd "Gia vị", "Nước lau sàn"…).
+  // Nếu đã chọn TỆP ở trên → chỉ hiện ngành hàng THUỘC tệp đó; chưa chọn tệp → hiện tất cả.
+  // Xếp theo số lượng sản phẩm giảm dần.
+  const catChips = useMemo(() => {
+    if (!catalog) return [] as string[];
+    const base = activeTep
+      ? catalog.products.filter((p) => categoryGroup(p) === activeTep && passCountry(p.id))
+      : catalog.products.filter((p) => passCountry(p.id));
+    const count = new Map<string, number>();
+    for (const p of base) {
+      const c = (p.category || "").trim();
+      if (!c) continue;
+      count.set(c, (count.get(c) ?? 0) + 1);
+    }
+    return [...count.keys()].sort((a, b) => (count.get(b) ?? 0) - (count.get(a) ?? 0));
+  }, [catalog, activeTep, passCountry]);
+
+  // % rẻ hơn mặt bằng cùng nhóm danh mục (giá hời).
+  const cheapScore = (p: Product) => {
+    const s = priceStats.get(p.id);
+    if (!s || s.min <= 0) return -1;
+    const avg = groupAvgMin.get(categoryGroup(p));
+    if (!avg) return -1;
+    return (avg - s.min) / avg;
+  };
+
+  // "Bán chạy khu vực": mỗi khu vực có mức bán chạy GIẢ ĐỊNH khác nhau, ổn định cho từng khu vực.
+  // Cộng thêm hành vi thật (lượt mua ×5 + lượt xem) nếu có. Chưa định vị → rỗng (UI mời bật vị trí).
+  // KHOÁ khu vực = PHƯỜNG·QUẬN (areaName) nếu reverse-geocode ra được → đổi phường là đổi gu bán chạy;
+  // nếu chưa có tên khu vực thì tạm gom theo ô lưới ~1km quanh toạ độ.
+  const areaHot = useMemo(() => {
+    if (!catalog || !userLoc) return [] as Product[];
+    const areaKey = areaName
+      ? areaName.trim().toLowerCase()
+      : `${userLoc.lat.toFixed(2)},${userLoc.lng.toFixed(2)}`;
+    const scored: { p: Product; score: number }[] = [];
+    for (const p of catalog.products) {
+      if (!passCountry(p.id)) continue;
+      const st = priceStats.get(p.id);
+      if (!st || st.stores <= 0) continue;
+      const realPop = (purchaseCounts[p.id] ?? 0) * 5 + (viewCounts[p.id] ?? 0);
+      const areaDemand = seedRand(`${areaKey}|${p.id}`); // 0..1 giả định theo khu vực
+      scored.push({ p, score: realPop * 1000 + areaDemand * 100 });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((x) => x.p);
+  }, [catalog, userLoc, areaName, priceStats, purchaseCounts, viewCounts, passCountry]);
+
+  // Top sản phẩm "bán chạy" để gắn tag: theo khu vực nếu đã định vị, không thì theo phổ biến chung.
+  const areaHotTopIds = useMemo(() => {
+    if (userLoc && areaHot.length) return new Set(areaHot.slice(0, 12).map((p) => p.id));
+    if (!catalog) return new Set<string>();
+    return new Set(
+      [...catalog.products]
+        .filter((p) => passCountry(p.id) && (priceStats.get(p.id)?.stores ?? 0) > 0)
+        .sort((a, b) => hotScore(b) - hotScore(a))
+        .slice(0, 12)
+        .map((p) => p.id)
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userLoc, areaHot, catalog, priceStats, purchaseCounts, viewCounts, passCountry]);
+
+  // Mỗi sản phẩm có những nguồn (chain) nào — dựa trên storeId của offer (mã nguồn, vd "THXL").
+  // Dùng để xếp ưu tiên hiển thị theo chuỗi.
+  const productChains = useMemo(() => {
+    const m = new Map<string, Set<string>>();
+    if (!catalog) return m;
+    for (const o of catalog.offers) {
+      const sid = String(o.storeId).trim().toUpperCase();
+      if (!sid) continue;
+      let set = m.get(o.productId);
+      if (!set) { set = new Set(); m.set(o.productId, set); }
+      set.add(sid);
+    }
+    return m;
+  }, [catalog]);
+
+  // Map tệp (nhóm danh mục) → danh sách chuỗi ưu tiên, ghép từ cột "ưu tiên" của tab "tệp"
+  // với hồ sơ tương ứng trong tab "ưu tiên hiển thị". Tệp không cấu hình → không có → hiển thị bình thường.
+  const priorityByGroup = useMemo(() => {
+    const m = new Map<string, string[]>();
+    if (!catalog?.groups || !catalog?.priorities) return m;
+    const byName = new Map<string, string[]>();
+    for (const pr of catalog.priorities) {
+      byName.set(pr.name.trim().toLowerCase(), pr.chains.map((c) => c.toUpperCase()).filter(Boolean));
+    }
+    for (const g of catalog.groups) {
+      const profile = (g.priority || "").trim().toLowerCase();
+      if (!profile) continue;
+      const chains = byName.get(profile);
+      if (chains?.length) m.set(g.label, chains);
+    }
+    return m;
+  }, [catalog]);
+
+  // Thứ tự hiển thị: tìm kiếm giữ relevance; còn lại theo bộ lọc nhanh (deal/giá hời/bán chạy)
+  // hoặc mặc định "phổ biến" theo lượt xem.
+  // Ưu tiên hiển thị: đẩy ~2 hàng đầu là sản phẩm chuỗi THXL (pinThxlTop), phần còn lại
+  // giữ nguyên. Áp cho TẤT CẢ chế độ: bộ lọc nhanh (deal/giá hời/bán chạy), lọc theo tệp,
+  // và trang chủ. Tệp nào có hồ sơ ưu tiên riêng trong sheet thì dùng hồ sơ đó (pinByChains).
+  const orderedMatches = useMemo(() => {
+    if (deferredQuery) return matches;
+    const list = [...matches];
+    if (quickFilter === "deal") {
+      return pinThxlTop(list.filter((p) => dealScore(p.id) > 0).sort((a, b) => dealScore(b.id) - dealScore(a.id)));
+    }
+    if (quickFilter === "cheap") {
+      return pinThxlTop(list.filter((p) => cheapScore(p) > 0).sort((a, b) => cheapScore(b) - cheapScore(a)));
+    }
+    if (quickFilter === "hot") {
+      // Bán chạy theo KHU VỰC định vị (không phải đề xuất chung).
+      return pinThxlTop(areaHot);
+    }
+    if (activeTep || activeCat) {
+      const prof = activeTep ? priorityByGroup.get(activeTep) : undefined;
+      return prof ? pinByChains(matches, prof) : pinThxlTop(matches);
+    }
+    list.sort((a, b) => (viewCounts[b.id] ?? 0) - (viewCounts[a.id] ?? 0));
+    return pinThxlTop(list);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [matches, deferredQuery, activeTep, activeCat, quickFilter, viewCounts, purchaseCounts, priceStats, groupAvgMin, productChains, priorityByGroup, areaHot]);
+
+  // Chuỗi cửa hàng "đang chiếm sóng" trong list đang xem: đếm sp theo chain (qua offer →
+  // store → chain), trả về chain nào có ≥60% sp. Dùng để hiển thị "Bán tại: X" dưới tiêu đề
+  // (vd vào "Đồ uống" mà toàn sp từ Circle K → ghi rõ Circle K). Trả null khi đa chuỗi/ít sp.
+  const dominantChain = useMemo<string | null>(() => {
+    if (!catalog || orderedMatches.length < 2 || activeChain) return null;
+    const count: Record<string, number> = {};
+    for (const p of orderedMatches) {
+      const chainsForP = new Set<string>();
+      for (const o of catalog.offers) {
+        if (o.productId !== p.id) continue;
+        const st = getStore(o.storeId);
+        if (st?.chain) chainsForP.add(st.chain);
+      }
+      chainsForP.forEach((c) => { count[c] = (count[c] ?? 0) + 1; });
+    }
+    let best: string | null = null;
+    let bestN = 0;
+    for (const [c, n] of Object.entries(count)) if (n > bestN) { best = c; bestN = n; }
+    return best && bestN / orderedMatches.length >= 0.6 ? best : null;
+  }, [catalog, orderedMatches, activeChain]);
+
+  // Gom sản phẩm của danh mục/tệp đang xem THEO NGUỒN BÁN (cửa hàng) — để trang danh mục
+  // hiện từng cửa hàng 1 hàng ngang (giống section trang chủ). Mỗi sp xuất hiện ở mọi
+  // nguồn có bán nó. Giữ thứ tự sp theo orderedMatches (đã xếp hạng + lọc danh mục).
+  const storeGroups = useMemo(() => {
+    if (!catalog) return [] as { chain: string; products: typeof orderedMatches }[];
+    const chainsByPid = new Map<string, Set<string>>();
+    for (const o of catalog.offers) {
+      const key = sourceKeyOf(o.storeId);
+      let s = chainsByPid.get(o.productId);
+      if (!s) { s = new Set(); chainsByPid.set(o.productId, s); }
+      s.add(key);
+    }
+    const byChain = new Map<string, typeof orderedMatches>();
+    for (const p of orderedMatches) {
+      const chains = chainsByPid.get(p.id);
+      if (!chains) continue;
+      for (const c of chains) {
+        let arr = byChain.get(c);
+        if (!arr) { arr = []; byChain.set(c, arr); }
+        arr.push(p);
+      }
+    }
+    return [...byChain.entries()]
+      .map(([chain, products]) => ({ chain, products }))
+      .sort((a, b) => b.products.length - a.products.length || chainLabel(a.chain).localeCompare(chainLabel(b.chain)));
+  }, [catalog, orderedMatches]);
+
+  // Hash chuỗi → [0,1): tạo "mức bán chạy" giả định ổn định theo (khu vực + sản phẩm).
+  function seedRand(str: string): number {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0) / 4294967295;
+  }
+
+  // Hạng ưu tiên của 1 sản phẩm theo danh sách chuỗi: vị trí (nhỏ nhất) của chuỗi mà sp có bán.
+  // Không thuộc chuỗi nào → -1 (xếp sau).
+  function chainRank(pid: string, chains: string[]): number {
+    if (!chains.length) return -1;
+    const set = productChains.get(pid);
+    if (!set) return -1;
+    for (let i = 0; i < chains.length; i++) if (set.has(chains[i])) return i;
+    return -1;
+  }
+
+  // Xếp ưu tiên hiển thị theo CHUỖI: nhóm sản phẩm theo hạng chuỗi (chains[0] trước chains[1]…),
+  // giữ nguyên thứ tự tương đối trong từng nhóm; sản phẩm không thuộc chuỗi nào xếp cuối.
+  // chains rỗng → giữ nguyên (hiển thị bình thường).
+  function pinByChains(items: Product[], chains: string[]): Product[] {
+    if (!chains.length) return items;
+    const buckets: Product[][] = chains.map(() => []);
+    const rest: Product[] = [];
+    for (const p of items) {
+      const rank = chainRank(p.id, chains);
+      if (rank < 0) rest.push(p);
+      else buckets[rank].push(p);
+    }
+    return [...buckets.flat(), ...rest];
+  }
+
+  // Đẩy tối đa ~2 hàng sản phẩm chuỗi THXL lên đầu (PIN_THXL_TOP, lưới tối đa 4 cột → 8 sp),
+  // phần còn lại GIỮ NGUYÊN thứ tự. Đơn giản hơn pinByChains: chỉ THXL, không xếp hạng TDAT.
+  function pinThxlTop(items: Product[]): Product[] {
+    const pinned: Product[] = [];
+    const rest: Product[] = [];
+    for (const p of items) {
+      if (pinned.length < PIN_THXL_TOP && (productChains.get(p.id)?.has("THXL") ?? false)) {
+        pinned.push(p);
+      } else {
+        rest.push(p);
+      }
+    }
+    return pinned.length ? [...pinned, ...rest] : items;
+  }
+
+  // Điểm "bán chạy": lượt mua (×5) + lượt xem + độ phủ điểm bán (proxy phổ biến, không bịa số).
+  // Khai báo dạng function (được hoist) để useMemo phía trên gọi được mà không bị lỗi TDZ.
+  function hotScore(p: Product) {
+    return (
+      (purchaseCounts[p.id] ?? 0) * 5 +
+      (viewCounts[p.id] ?? 0) +
+      (priceStats.get(p.id)?.stores ?? 0) * 0.4
+    );
+  }
+
+  // Gắn tag tự động cho mỗi sản phẩm: Deal hời (chênh giá nhiều) · Giá hời (rẻ hơn mặt bằng) · Bán chạy.
+  const recoTags = useMemo(() => {
+    const m = new Map<string, { key: string; label: string; cls: string }[]>();
+    if (!catalog) return m;
+    for (const p of catalog.products) {
+      const tags: { key: string; label: string; cls: string }[] = [];
+      const d = dealScore(p.id);
+      if (d >= 0.15)
+        tags.push({ key: "deal", label: t("-{x}%", { x: Math.round(d * 100) }), cls: "bg-rose-600 text-white" });
+      const c = cheapScore(p);
+      if (c >= 0.1) tags.push({ key: "cheap", label: t("Giá hời"), cls: "bg-emerald-600 text-white" });
+      if (areaHotTopIds.has(p.id)) tags.push({ key: "hot", label: t("Bán chạy"), cls: "bg-amber-500 text-white" });
+      if (tags.length) m.set(p.id, tags.slice(0, 2));
+    }
+    return m;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog, priceStats, groupAvgMin, viewCounts, purchaseCounts, areaHotTopIds, lang]);
+
+  const totalPages = Math.max(1, Math.ceil(orderedMatches.length / PAGE_SIZE));
+  const pageItems = useMemo(
+    () => orderedMatches.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+    [orderedMatches, page]
+  );
+
+  // Nhóm sản phẩm theo tệp — dùng cho layout section ở trang chủ (không search/filter).
+  // CHỈ hiển thị section khai báo trong tab DanhMuc của Google Sheet. Sản phẩm rơi vào
+  // tệp không có trong DanhMuc (vd "Khác" tự sinh do group trống/không match) → bị ẨN
+  // khỏi homepage để config là source of truth. Vẫn tìm/lọc được qua search.
+  const groupSections = useMemo(() => {
+    if (!catalog) return [] as { name: string; emoji?: string; products: Product[] }[];
+    const byGroup = new Map<string, Product[]>();
+    for (const p of orderedMatches) {
+      // Hỗ trợ multi-group: 1 sản phẩm có thể nằm trong nhiều tệp (vd vừa "Giỏ tạp hóa"
+      // vừa "Worldcup"). Nếu `groups` có nhiều phần tử → thêm vào TỪNG tệp.
+      const gs = p.groups && p.groups.length ? p.groups : [categoryGroup(p) || "Khác"];
+      for (const g of gs) {
+        if (!byGroup.has(g)) byGroup.set(g, []);
+        byGroup.get(g)!.push(p);
+      }
+    }
+    // Bottom sections lấy tệp từ tab DanhMuc — KHÔNG dùng `catalog.groups`
+    // (vốn là cấu hình top tiles, sheet khác). Tách 2 nguồn cho 2 mục đích riêng.
+    //
+    // CẤU HÌNH HIỂN THỊ TỪ SHEET DanhMuc:
+    //  - Cột "Thứ tự ưu tiên" (C): số NHỎ hiện TRƯỚC; trống/0/NaN → đứng cuối,
+    //    giữ thứ tự nhập trong sheet.
+    //  - Cột "Hiện" (D): ô là "Ẩn" → KHÔNG render trên homepage (sản phẩm vẫn tìm
+    //    được qua search, chỉ ẩn khỏi danh sách tệp).
+    //  - Sự kiện (vd World Cup) đặt số 1 ở cột C để nhảy lên đầu.
+    const allGroups = (catalog.danhMucGroups ?? catalog.groups ?? []).filter((g) => !g.link);
+    const visibleGroups = allGroups.filter((g) => !g.hidden);
+    const sortedGroups = visibleGroups
+      .map((g, i) => ({ g, i }))
+      .sort((a, b) => {
+        // order undefined → đẩy về cuối; trong cùng nhóm có/không order, giữ thứ tự gốc.
+        const ao = a.g.order;
+        const bo = b.g.order;
+        if (ao != null && bo != null) return ao - bo;
+        if (ao != null) return -1;
+        if (bo != null) return 1;
+        return a.i - b.i;
+      })
+      .map((x) => x.g);
+    // So khớp CASE-INSENSITIVE giữa label sheet và bucket sản phẩm: sheet ghi "khác"
+    // (k thường), bucket nội bộ rơi vào "Khác" (K hoa) do fallback. Nếu strict-match,
+    // tệp sheet sẽ không render dù có sản phẩm. Build map lower-case 1 lần để lookup nhanh.
+    const byGroupCI = new Map<string, Product[]>();
+    byGroup.forEach((v, k) => byGroupCI.set(k.toLowerCase(), v));
+    // User mong đợi: thêm dòng mới vào sheet → thấy NGAY trên web kể cả chưa có sản phẩm.
+    // Vì vậy KHÔNG lọc bỏ tệp rỗng ở đây; layer render quyết định hiện placeholder hay ẩn.
+    const ordered: { name: string; emoji?: string; products: Product[] }[] = [];
+    for (const g of sortedGroups) {
+      const products = byGroupCI.get(g.label.toLowerCase()) ?? [];
+      ordered.push({ name: g.label, emoji: g.emoji, products });
+    }
+    return ordered;
+  }, [catalog, orderedMatches]);
+
+  // Danh mục túi ghép/đôi/đa dạng — nhận diện để render TÚI thay vì sản phẩm lẻ.
+  const TUI_CAT_RE = /túi ghép|túi đôi|túi.*đa dạng/i;
+  const isTuiActive = !!activeTep && TUI_CAT_RE.test(activeTep) && !!catalog?.tui?.length;
+  // Trang DANH MỤC/TỆP (chưa lọc theo cửa hàng/nhãn/tìm kiếm) → hiện sản phẩm GOM THEO CỬA HÀNG,
+  // mỗi cửa hàng 1 hàng ngang + "Xem tất cả". Bấm "Xem tất cả" sẽ set activeChain → chuyển sang
+  // lưới dọc (giống section trang chủ). Túi ghép vẫn giữ lưới túi riêng.
+  const categoryStoreView = (!!activeCat || !!activeTep) && !activeChain && !activeBrand && !deferredQuery.trim() && !quickFilter && !isTuiActive;
+  const loaiLabel = (l: string) => (l === "T2" ? t("Túi đôi") : l === "TĐD" ? t("Túi đa dạng") : t("Túi ghép"));
+  // Giá combo: dùng giaCombo nếu sheet có; nếu trống (vd nguồn SanPham) → cộng giá thành viên từ catalog.
+  const tuiCombo = (tu: import("@/lib/types").Tui) =>
+    tu.giaCombo || tu.items.reduce((s, it) => s + (it.gia || priceStats.get(it.productId)?.min || 0), 0);
+
+  // Đổi tìm kiếm / danh mục / lọc nhanh → quay về trang 1.
+  useEffect(() => {
+    setPage(1);
+  }, [query, activeTep, activeCat, quickFilter]);
+
+  // Mở danh mục / lọc nhanh (vd bấm "Xem tất cả") → cuộn LÊN ĐẦU để xem danh sách từ trên.
+  // Cuộn tức thì NGAY + lặp lại sau khi layout đổi (group sections ẩn → lưới hiện, ảnh tải)
+  // để không bị kẹt ở giữa/cuối trang như khi dùng smooth.
+  useEffect(() => {
+    if (!(activeTep || activeCat || quickFilter)) return;
+    window.scrollTo(0, 0);
+    const r = requestAnimationFrame(() => window.scrollTo(0, 0));
+    const t = setTimeout(() => window.scrollTo(0, 0), 120);
+    return () => { cancelAnimationFrame(r); clearTimeout(t); };
+  }, [activeTep, activeCat, quickFilter]);
+
+  const allOffers = useMemo(
+    () => (catalog && selected ? rankOffersForProduct(catalog, selected, userLoc) : []),
+    // storesReady: tính lại sau khi nạp toạ độ cửa hàng từ sheet.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [catalog, selected, userLoc, storesReady]
+  );
+
+  // Cửa hàng online (không toạ độ → distanceKm=null) luôn giữ; cửa hàng có vị trí thì
+  // chỉ qua khi nằm trong bán kính. radiusKm=null → không lọc.
+  const withinRadius = (d: number | null) => radiusKm == null || d == null || d <= radiusKm;
+
+  // Offer trong bán kính — mọi thứ (rẻ nhất, tiết kiệm, marker) tính trên tập này cho nhất quán.
+  const offers = useMemo(
+    () => (radiusKm != null ? allOffers.filter((o) => withinRadius(o.distanceKm)) : allOffers),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allOffers, radiusKm]
+  );
+  const cheapest = cheapestInStock(offers);
+
+  const maxInStock = useMemo(
+    () => offers.filter((o) => o.inStock).reduce((m, o) => Math.max(m, o.price), 0),
+    [offers]
+  );
+
+  const displayOffers = useMemo(() => {
+    if (sortBy === "distance" && userLoc) {
+      return [...offers].sort((a, b) => {
+        if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
+        return (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity);
+      });
+    }
+    return offers;
+  }, [offers, sortBy, userLoc]);
+
+  // Cửa hàng gần nhất (còn hàng, có khoảng cách) — để gắn tag "Gần nhất" khi sắp theo "Gần".
+  const nearestStoreId = useMemo(() => {
+    if (!userLoc) return null;
+    const near = offers
+      .filter((o) => o.inStock && o.distanceKm != null)
+      .sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity))[0];
+    return near?.storeId ?? null;
+  }, [offers, userLoc]);
+
+  // Sản phẩm tương tự: ưu tiên dùng cấu hình từ tab "tương tự" trong sheet;
+  // fallback → cùng nhóm danh mục, ưu tiên loại đang có giá.
+  const similar = useMemo(() => {
+    if (!catalog || !selected) return [] as Product[];
+
+    // Tìm nhóm sheet khớp với sản phẩm đang xem (so ID trước, rồi tên không phân biệt hoa thường)
+    const sg = catalog.similarGroups?.find((g) =>
+      g.products.some(
+        (s) =>
+          s.toLowerCase() === selected.id.toLowerCase() ||
+          selected.name.toLowerCase().includes(s.toLowerCase()) ||
+          s.toLowerCase().includes(selected.name.toLowerCase()),
+      ),
+    );
+
+    if (sg) {
+      // Lấy các sản phẩm trong cùng nhóm, bỏ chính nó
+      const norm = (s: string) => s.toLowerCase();
+      return catalog.products
+        .filter(
+          (p) =>
+            p.id !== selected.id &&
+            sg.products.some(
+              (s) =>
+                norm(s) === norm(p.id) ||
+                p.name.toLowerCase().includes(norm(s)) ||
+                norm(s).includes(p.name.toLowerCase()),
+            ),
+        )
+        .sort((a, b) => {
+          const sa = (priceStats.get(a.id)?.stores ?? 0) > 0 ? 1 : 0;
+          const sb = (priceStats.get(b.id)?.stores ?? 0) > 0 ? 1 : 0;
+          return sb - sa;
+        })
+        .slice(0, 10);
+    }
+
+    // Fallback: cùng nhóm danh mục
+    const g = categoryGroup(selected);
+    return catalog.products
+      .filter((p) => p.id !== selected.id && categoryGroup(p) === g)
+      .sort((a, b) => {
+        const sa = (priceStats.get(a.id)?.stores ?? 0) > 0 ? 1 : 0;
+        const sb = (priceStats.get(b.id)?.stores ?? 0) > 0 ? 1 : 0;
+        return sb - sa;
+      })
+      .slice(0, 10);
+  }, [catalog, selected, priceStats]);
+
+  const center: [number, number] = userLoc ? [userLoc.lat, userLoc.lng] : HCM_CENTER;
+
+  const markers: MapMarker[] = useMemo(() => {
+    if (selected && offers.length) {
+      return offers.map((o) => ({
+        store: o.store,
+        price: o.price,
+        inStock: o.inStock,
+        cheapest: cheapest?.storeId === o.storeId,
+        nearest: nearestStoreId === o.storeId,
+      }));
+    }
+    let stores = getStores();
+    // Lọc theo QUỐC GIA: store nằm ngoài quốc gia user đang đứng → ẩn khỏi map.
+    // Hiện toàn bộ store của catalog là VN (Vietnam bbox: lat 8.0-23.5, lng 102-110).
+    // User ở quốc gia khác (vd Canada/Mỹ) → không hiện store VN trên map nữa.
+    if (country && country !== "vn") {
+      stores = stores.filter((s) => {
+        if (s.lat == null || s.lng == null) return false;
+        const inVN = s.lat >= 8 && s.lat <= 23.5 && s.lng >= 102 && s.lng <= 110;
+        return !inVN; // giữ store ngoài VN; bỏ store trong VN
+      });
+    }
+    // Siết theo VÙNG (tỉnh/thành): chỉ hiện cửa hàng vật lý thuộc vùng user đang đứng.
+    // Cửa hàng chưa xác định được vùng → giữ (tránh giấu nhầm).
+    if (region) {
+      stores = stores.filter((s) => {
+        const rk = storeRegionKey(s);
+        return rk === undefined || rk === region;
+      });
+    }
+    if (radiusKm != null && userLoc) {
+      stores = stores.filter((s) =>
+        s.lat != null && s.lng != null
+          ? distanceKm(userLoc, { lat: s.lat, lng: s.lng }) <= radiusKm
+          : false,
+      );
+    }
+    return stores.map((s) => ({ store: s }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, offers, cheapest, nearestStoreId, radiusKm, userLoc, country, region, storesReady]);
+
+  // Bấm "Vào mua hàng" → mở web cửa hàng đồng thời ghi nhận 1 lượt mua.
+  async function recordBuy(o: RankedOffer) {
+    setToast(t("Đã ghi nhận mua {product} tại {store}", { product: o.product.name, store: o.store.name }));
+    setTimeout(() => setToast(""), 3500);
+    await addPurchase({
+      productId: o.product.id,
+      productName: o.product.name,
+      storeId: o.store.id,
+      storeName: o.store.name,
+      chain: o.store.chain,
+      qty: 1,
+      unitPrice: o.price,
+      buyerLat: userLoc?.lat,
+      buyerLng: userLoc?.lng,
+      buyerAddr: userAddr || undefined,
+    });
+  }
+
+  // "Có so sánh giá" = bán ở ≥2 nơi (có cái để so). Còn lại (1 nguồn / chưa có giá) → "Vào mua".
+  const canCompare = (p: Product) => (priceStats.get(p.id)?.stores ?? 0) >= 2;
+
+  // Mở thẳng popup "trợ lý đặt hàng" (OrderAgentModal) cho 1 sản phẩm: chọn offer
+  // rẻ nhất còn hàng (fallback: offer đầu / form liên hệ nếu chưa có giá).
+  function openBuyAgent(p: Product) {
+    if (isMusicAlbum(p)) { setAlbumProduct(p); return; }
+    if (!catalog) return;
+    const ranked = rankOffersForProduct(catalog, p, userLoc);
+    const best = cheapestInStock(ranked) ?? ranked[0];
+    if (best) setBuyOffer(best);
+    else openBuyForm(p);
+  }
+
+  // Mở form đặt mua cho sản phẩm không so sánh được giá; điền sẵn địa chỉ đã định vị.
+  function openBuyForm(p: Product, store?: Store) {
+    if (isMusicAlbum(p)) { setAlbumProduct(p); return; }
+    setBuyProduct(p);
+    setBuyStore(store ?? null);
+    setBuyName("");
+    setBuyPhone("");
+    setBuyAddr(userAddr || "");
+    setBuyQty(1);
+    setBuyNote("");
+  }
+
+  // Gửi đơn đặt mua: kiểm tra tối thiểu (tên + SĐT), ghi nhận kèm thông tin liên hệ.
+  async function submitBuy() {
+    if (!buyProduct) return;
+    const name = buyName.trim();
+    const phone = buyPhone.trim();
+    if (name.length < 2) {
+      setToast(t("Vui lòng nhập họ tên người nhận"));
+      setTimeout(() => setToast(""), 3000);
+      return;
+    }
+    if (phone.length < 8) {
+      setToast(t("Vui lòng nhập số điện thoại / Zalo hợp lệ"));
+      setTimeout(() => setToast(""), 3000);
+      return;
+    }
+    setBuySubmitting(true);
+    // Ưu tiên cửa hàng chọn từ popup bản đồ; nếu không có thì lấy offer rẻ nhất sẵn có.
+    const off = buyStore
+      ? catalog?.offers.find((o) => o.productId === buyProduct.id && o.storeId === buyStore.id)
+      : catalog?.offers.find((o) => o.productId === buyProduct.id && o.price > 0);
+    const unitPrice =
+      off?.price || priceStats.get(buyProduct.id)?.min || 0;
+    try {
+      await addPurchase({
+        productId: buyProduct.id,
+        productName: buyProduct.name,
+        storeId: buyStore?.id ?? off?.storeId ?? "other",
+        storeName: buyStore?.name ?? off?.storeId ?? "Affree",
+        chain: buyStore?.chain ?? "other",
+        qty: buyQty,
+        unitPrice,
+        buyerName: name,
+        buyerPhone: phone,
+        buyerAddr: buyAddr.trim() || userAddr || undefined,
+        buyerNote: buyNote.trim() || undefined,
+        buyerLat: userLoc?.lat,
+        buyerLng: userLoc?.lng,
+      });
+    } finally {
+      setBuySubmitting(false);
+    }
+    const productName = buyProduct.name;
+    setBuyProduct(null);
+    setBuyStore(null);
+    setToast(t("Đã gửi yêu cầu mua {product} — shop sẽ liên hệ bạn sớm.", { product: productName }));
+    setTimeout(() => setToast(""), 4000);
+  }
+
+  // Đăng ký "báo giá giảm" cho sản phẩm đang xem → lưu lead (SĐT + món + giá hiện tại).
+  // Phản hồi TỨC THÌ: lưu localStorage + báo thành công ngay, việc đẩy lên Google Sheet
+  // chạy nền (addAlert không await) để người dùng không phải đợi round-trip Apps Script.
+  function submitAlert() {
+    if (!selected) return;
+    const phone = alertPhone.trim();
+    if (phone.length < 8) {
+      setToast(t("Vui lòng nhập số điện thoại/Zalo hợp lệ"));
+      setTimeout(() => setToast(""), 3000);
+      return;
+    }
+    // Sửa lại = xoá đăng ký cũ rồi tạo mới (giữ localStorage gọn, 1 món 1 đăng ký).
+    if (myAlert) removeAlert(myAlert.id);
+    void addAlert({
+      phone,
+      productId: selected.id,
+      productName: selected.name,
+      priceAtSignup: cheapest?.price ?? 0,
+    });
+    // addAlert ghi localStorage đồng bộ trước khi gọi mạng → đọc lại được ngay.
+    setMyAlert(getAlertForProduct(selected.id));
+    setAlertOpen(false);
+    setAlertPhone("");
+    setToast(t("Đã đăng ký báo giá cho {product}", { product: selected.name }));
+    setTimeout(() => setToast(""), 3500);
+  }
+
+  // Xoá đăng ký báo giá của món đang xem (chỉ trên thiết bị này).
+  function deleteAlert() {
+    if (!myAlert) return;
+    removeAlert(myAlert.id);
+    setMyAlert(null);
+    setAlertOpen(false);
+    setAlertPhone("");
+    setToast(t("Đã huỷ đăng ký báo giá"));
+    setTimeout(() => setToast(""), 3000);
+  }
+
+  // Mở form để sửa lại SĐT đã đăng ký (điền sẵn số cũ).
+  function openEditAlert() {
+    setAlertPhone(myAlert?.phone ?? "");
+    setAlertOpen(true);
+  }
+
+  // Lưới dịch vụ = Đi chợ + các ô DANH MỤC tạo động từ Google Sheet + dịch vụ ngoài.
+  const services = useMemo<ServiceTile[]>(() => {
+    // Ưu tiên cấu hình từ tab "tệp" (Google Sheet) — gồm cả ô lọc lẫn ô link.
+    const raw = catalog?.groups?.length
+      ? buildTilesFromGroups(catalog.groups, catalog.products)
+      // Chưa có tab "tệp" → dựng như cũ: tệp suy luận + dịch vụ ngoài.
+      : [...SERVICE_LEAD, ...buildCategoryTiles(catalog?.products ?? []), ...SERVICE_TAIL];
+    // Ẩn các tệp trong HIDDEN_TILE_LABELS (vd "Đi chợ") dù còn khai báo trong sheet.
+    return raw.filter((s) => !HIDDEN_TILE_LABELS.has((s.label || "").trim().toLowerCase()));
+  }, [catalog]);
+
+  // Bật/tắt mũi tên cuộn theo vị trí hiện tại của thanh cuộn ngang.
+  function updateSvcArrows() {
+    const el = svcScrollRef.current;
+    if (!el) return;
+    setSvcArrows({
+      left: el.scrollLeft > 4,
+      right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4,
+    });
+  }
+  useEffect(() => {
+    updateSvcArrows();
+    const onResize = () => updateSvcArrows();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [services.length, selected, query]);
+
+  // Mũi tên cuộn cho carousel "Giá hời quanh đây".
+  function updateDealArrows() {
+    const el = dealScrollRef.current;
+    if (!el) return;
+    setDealArrows({
+      left: el.scrollLeft > 4,
+      right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4,
+    });
+  }
+  useEffect(() => {
+    updateDealArrows();
+    const onResize = () => updateDealArrows();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [areaDeals.length, selected, query]);
+
+  // Mũi tên cuộn cho carousel "Nhãn tài trợ - Nhãn phổ biến".
+  function updateSponsorArrows() {
+    const el = sponsorScrollRef.current;
+    if (!el) return;
+    setSponsorArrows({
+      left: el.scrollLeft > 4,
+      right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4,
+    });
+  }
+  useEffect(() => {
+    updateSponsorArrows();
+    const onResize = () => updateSponsorArrows();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog?.sponsors?.length, selected, query]);
+
+  // Bấm 1 ô dịch vụ ở lưới "siêu ứng dụng".
+  function openService(s: ServiceTile) {
+    setSelected(null);
+    setQuery("");
+    setActiveService(s.key);
+    if (s.kind === "all") {
+      setActiveTep(null);
+      setActiveCat(null);
+      setActiveBrand(null);
+      setActiveChain(null);
+      setPage(1);
+    } else if (s.kind === "filter" && s.cat) {
+      // Chọn TỆP mới → đặt lại ngành hàng (chip) về "Tất cả" cho khớp tệp vừa chọn.
+      setActiveTep(s.cat);
+      setActiveCat(null);
+      setActiveBrand(null);
+      setActiveChain(null);
+      setPage(1);
+      setToast(t("Đang xem: {label}", { label: t(s.label) }));
+      setTimeout(() => setToast(""), 2500);
+    } else if (s.kind === "link" && /liên hệ.*affree/i.test(s.label)) {
+      // Tile "Liên hệ dịch vụ - Affree" → mở popup form liên hệ trong app, không mở link ngoài.
+      // Prefill từ profile đã lưu (tên/SĐT) + userAddr (khu vực) để khách đỡ phải gõ lại.
+      const saved = getProfile();
+      setContactName(saved.name);
+      setContactPhone(saved.phone);
+      setContactArea(userAddr || saved.address || "");
+      setContactKind("tu-van");
+      setContactEmail("");
+      setContactMsg("");
+      setContactError("");
+      setContactOpen(true);
+    } else if (s.kind === "link" && s.url) {
+      window.open(s.url, "_blank", "noopener,noreferrer");
+      setToast(t("Mở {label} (trang dịch vụ bên ngoài)", { label: t(s.label) }));
+      setTimeout(() => setToast(""), 3000);
+    } else {
+      setToast(t("{label} — sắp ra mắt", { label: t(s.label) }));
+      setTimeout(() => setToast(""), 2500);
+    }
+  }
+
+  if (!catalog) {
+    return (
+      <div className="fixed inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-slate-50 via-sky-50 to-emerald-50">
+        <svg className="mb-3 h-10 w-10 animate-spin text-emerald-500" viewBox="0 0 24 24" fill="none">
+          <circle className="opacity-20" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+          <path className="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+        </svg>
+        <p className="text-sm font-medium text-slate-500">Đang tải dữ liệu…</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-slate-50 via-sky-50 to-emerald-50 text-slate-900">
+      <header ref={headerRef} className="sticky top-0 z-[2100] border-b border-white/40 bg-white/70 backdrop-blur-2xl" style={{ WebkitBackdropFilter: "blur(32px)" }}>
+        <div className="mx-auto max-w-6xl px-3 pb-2 pt-3 sm:px-4">
+          <div className="flex items-center gap-2 sm:gap-3">
+          {/* Nút Quay lại: hiện khi đang xem trang con (filter/route khác `/`).
+              Click → reset filter + về `/` để user luôn có lối thoát rõ ràng. */}
+          {(query.trim() || quickFilter || activeTep || activeCat || activeBrand || activeChain || selected) && (
+            <button
+              onClick={() => {
+                setSelected(null);
+                setActiveTep(null);
+                setActiveCat(null);
+                setActiveBrand(null);
+                setActiveChain(null);
+                setQuickFilter(null);
+                setQuery("");
+                setPage(1);
+                router.push("/");
+              }}
+              title={t("Quay lại trang chính")}
+              aria-label={t("Quay lại trang chính")}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 shadow-sm transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 active:scale-95"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M15 18l-6-6 6-6"/>
+              </svg>
+            </button>
+          )}
+          <Link
+            href="/"
+            onClick={() => {
+              // Reset bằng startTransition để re-render lớn (clear filter → show ALL sections)
+              // chạy ở priority THẤP, không block navigation/scroll. URL chuyển về "/" ngay,
+              // các section nặng (sponsors/deals/groupSections) render dần sau.
+              // Cuộn lên đầu trước để user thấy header thay vì chờ skeleton.
+              window.scrollTo(0, 0);
+              startTransition(() => {
+                setSelected(null);
+                setActiveTep(null);
+                setActiveCat(null);
+                setActiveBrand(null);
+                setActiveChain(null);
+                setActiveService(null);
+                setQuickFilter(null);
+                setQuery("");
+                setPage(1);
+              });
+            }}
+            className="flex shrink-0 items-center gap-2"
+          >
+            <Logo size={34} />
+            <span className="flex flex-col leading-tight">
+              <span className="flex items-center gap-1.5 whitespace-nowrap text-lg font-bold tracking-tight">
+                Affree
+                <button
+                  onClick={(e) => { e.preventDefault(); setVerOpen(true); }}
+                  title={t("Phiên bản & tính năng sắp tới")}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 transition hover:bg-emerald-100"
+                >
+                  v{APP_VERSION}
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="M12 16v-4" />
+                    <path d="M12 8h.01" />
+                  </svg>
+                </button>
+              </span>
+              <span className="flex flex-col text-[11px] leading-tight text-slate-500">
+                <span className="font-semibold text-slate-700">{t("Kết nối mua bán - Không thu phí")}</span>
+                <span>{t("Tìm gì cũng có - Giá hời quanh đây")}</span>
+              </span>
+            </span>
+          </Link>
+          <div className="ml-auto flex min-w-0 items-center justify-end gap-1.5 sm:flex-initial sm:gap-2">
+            {/* Vị trí: trên desktop nằm cùng hàng với Logo + Giỏ hàng; trên mobile chuyển
+                xuống hàng riêng bên dưới (full-width) để hàng trên còn chỗ cho Giỏ hàng + Lịch sử. */}
+            <div className="relative hidden min-w-0 sm:block sm:flex-initial">
+              <button
+                onClick={() => setLocOpen((v) => !v)}
+                title={t("Vị trí của bạn")}
+                className={`flex w-full min-w-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-sm font-medium transition sm:max-w-[230px] sm:gap-1.5 sm:px-3 ${
+                  geoState === "ok"
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                    : "border-slate-300 hover:bg-slate-100"
+                }`}
+              >
+                <span className="shrink-0">📍</span>
+                <MarqueeText className="min-w-0 flex-1 text-left">{
+                  geoState === "locating"
+                    ? t("Đang định vị…")
+                    : userLoc
+                      ? userAddr || t("Đã có vị trí")
+                      : t("Chọn vị trí")
+                }</MarqueeText>
+              </button>
+            </div>
+            {/* Giỏ hàng + Lịch sử — hiện ở mọi viewport (mobile + desktop) cùng hàng với Logo. */}
+            <button
+              onClick={() => setCartOpen(true)}
+              className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 shadow-sm transition hover:border-emerald-300 hover:bg-emerald-100 active:scale-95"
+              aria-label={t("Giỏ hàng")}
+              title={t("Giỏ hàng")}
+            >
+              <span key={`bump-d-${cartBumpKey}`} className={cartBumpKey > 0 ? "flex animate-cart-bump" : "flex text-emerald-600"}>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="9" cy="21" r="1" /><circle cx="20" cy="21" r="1" />
+                  <path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6" />
+                </svg>
+              </span>
+              {cartBumpKey > 0 && (
+                <span key={`plus-d-${cartBumpKey}`} className="animate-cart-plus-one">+1</span>
+              )}
+              {cartItems.length > 0 && (
+                <span
+                  key={`badge-d-${cartBumpKey}`}
+                  className={`absolute -right-1.5 -top-1.5 flex h-5 min-w-[1.25rem] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white shadow-sm ${cartBumpKey > 0 ? "animate-cart-ring" : ""}`}
+                >
+                  {cartItems.reduce((s, i) => s + i.qty, 0)}
+                </span>
+              )}
+            </button>
+            <Link
+              href="/history"
+              title={t("Lịch sử mua")}
+              aria-label={t("Lịch sử mua")}
+              className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 shadow-sm transition hover:border-slate-300 hover:bg-slate-100 active:scale-95"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-slate-500">
+                <circle cx="12" cy="12" r="10" />
+                <polyline points="12 6 12 12 16 14" />
+              </svg>
+            </Link>
+          </div>
+          </div>
+          {/* Mobile-only: thanh vị trí (full-width) ở dòng dưới — để dòng trên gọn cho Logo + Giỏ hàng + Lịch sử. */}
+          <div className="mt-2 sm:hidden">
+            <button
+              onClick={() => setLocOpen((v) => !v)}
+              title={t("Vị trí của bạn")}
+              className={`flex w-full min-w-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-sm font-medium transition ${
+                geoState === "ok"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-slate-300 hover:bg-slate-100"
+              }`}
+            >
+              <span className="shrink-0">📍</span>
+              <MarqueeText className="min-w-0 flex-1 text-left">{
+                geoState === "locating"
+                  ? t("Đang định vị…")
+                  : userLoc
+                    ? userAddr || t("Đã có vị trí")
+                    : t("Chọn vị trí")
+              }</MarqueeText>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {locOpen && (
+        <LocationPanel
+          geoState={geoState}
+          locate={locate}
+          addrQuery={addrQuery}
+          setAddrQuery={setAddrQuery}
+          addrResults={addrResults}
+          addrSearching={addrSearching}
+          addrSearched={addrSearched}
+          searchAddress={searchAddress}
+          pickAddress={pickAddress}
+          onClose={() => setLocOpen(false)}
+          t={t}
+        />
+      )}
+
+      {verOpen && (
+        <div
+          className="fixed inset-0 z-[2200] flex items-center justify-center bg-slate-900/30 backdrop-blur-md p-4"
+          onClick={() => setVerOpen(false)}
+        >
+          <div
+            className="liquid-glass max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-3xl p-5"
+            onClick={(e) => e.stopPropagation()}
+            style={{ WebkitBackdropFilter: "blur(32px)" }}
+          >
+            <div className="mb-1 flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Logo size={30} />
+                <div>
+                  <p className="text-base font-bold tracking-tight">
+                    Affree
+                    <span className="ml-2 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700">
+                      {t("Phiên bản")} {APP_VERSION}
+                    </span>
+                  </p>
+                  <p className="text-xs text-slate-500">{t("Kết nối mua bán - Không thu phí")} · {t("Tìm gì cũng có - Giá hời quanh đây")}</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setVerOpen(false)}
+                aria-label={t("Đóng")}
+                className="shrink-0 rounded-lg px-2 py-1 text-lg leading-none text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+              >
+                ✕
+              </button>
+            </div>
+
+            {VERSION_HISTORY[0] && (
+              <>
+                <p className="mt-3 mb-2 flex items-center gap-2 text-sm font-semibold text-slate-700">
+                  <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-700">
+                    {t("Mới")}
+                  </span>
+                  {t("Có gì trong bản {v}", { v: VERSION_HISTORY[0].version })}
+                  {VERSION_HISTORY[0].date && (
+                    <span className="text-xs font-normal text-slate-400">· {VERSION_HISTORY[0].date}</span>
+                  )}
+                </p>
+                <div className="mb-1 flex flex-col gap-3">
+                  {VERSION_HISTORY[0].children.map((sub, idx) => {
+                    const isLatest = idx === 0;
+                    const subOpen = isLatest || expandedSubs.has(sub.subVersion);
+                    return (
+                      <div key={sub.subVersion} className="flex flex-col gap-1.5">
+                        {isLatest ? (
+                          <p className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                            <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                              v{sub.subVersion}
+                            </span>
+                            {sub.date && <span className="font-normal text-slate-400">· {sub.date}</span>}
+                          </p>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedSubs((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(sub.subVersion)) next.delete(sub.subVersion);
+                                else next.add(sub.subVersion);
+                                return next;
+                              })
+                            }
+                            aria-expanded={subOpen}
+                            className="flex w-full items-center justify-between gap-2 text-left transition hover:opacity-80"
+                          >
+                            <span className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                              <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                                v{sub.subVersion}
+                              </span>
+                              {sub.date && <span className="font-normal text-slate-400">· {sub.date}</span>}
+                            </span>
+                            <span className="flex items-center gap-1 text-[11px] font-normal text-slate-500">
+                              {subOpen ? t("Thu gọn") : t("Xem chi tiết")}
+                              <svg className={`transition ${subOpen ? "rotate-180" : ""}`} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="m6 9 6 6 6-6" />
+                              </svg>
+                            </span>
+                          </button>
+                        )}
+                        {subOpen && (
+                          <ol className="flex flex-col gap-1 pl-1">
+                            {sub.highlights.map((it, i) => (
+                              <li key={i} className="flex gap-2 text-xs leading-snug text-slate-600">
+                                <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-600">{i + 1}.</span>
+                                <span>{it}</span>
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            {VERSION_HISTORY.length > 1 && (
+              <>
+                <p className="mt-4 mb-2 flex items-center gap-2 text-sm font-semibold text-slate-700">
+                  <span className="rounded-md bg-slate-200 px-2 py-0.5 text-xs font-bold text-slate-600">
+                    {t("Cũ")}
+                  </span>
+                  {t("Phiên bản trước")}
+                </p>
+                <div className="flex flex-col gap-1.5">
+                  {VERSION_HISTORY.slice(1).map((v) => {
+                    const isOpen = expandedVer === v.version;
+                    return (
+                      <div key={v.version} className="rounded-xl border border-slate-200 bg-white">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedVer(isOpen ? null : v.version)}
+                          aria-expanded={isOpen}
+                          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm font-medium text-slate-700 transition hover:bg-slate-50"
+                        >
+                          <span className="flex items-center gap-2">
+                            <span className="font-semibold">v{v.version}</span>
+                            {v.date && <span className="text-xs font-normal text-slate-400">{v.date}</span>}
+                          </span>
+                          <span className="flex items-center gap-1 text-xs font-normal text-slate-500">
+                            {isOpen ? t("Thu gọn") : t("Xem chi tiết")}
+                            <svg className={`transition ${isOpen ? "rotate-180" : ""}`} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="m6 9 6 6 6-6" />
+                            </svg>
+                          </span>
+                        </button>
+                        {isOpen && (
+                          <div className="flex flex-col gap-3 border-t border-slate-100 px-3 py-2.5">
+                            {v.children.map((sub) => (
+                              <div key={sub.subVersion} className="flex flex-col gap-1.5">
+                                <p className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                                  <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                                    v{sub.subVersion}
+                                  </span>
+                                  {sub.date && <span className="font-normal text-slate-400">· {sub.date}</span>}
+                                </p>
+                                <ol className="flex flex-col gap-1 pl-1">
+                                  {sub.highlights.map((it, i) => (
+                                    <li key={i} className="flex gap-2 text-xs leading-snug text-slate-600">
+                                      <span className="shrink-0 font-mono text-[11px] font-semibold text-slate-500">{i + 1}.</span>
+                                      <span>{it}</span>
+                                    </li>
+                                  ))}
+                                </ol>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            <p className="mt-4 mb-2 flex items-center gap-2 text-sm font-semibold text-slate-700">
+              <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-700">
+                {t("Sắp ra mắt")}
+              </span>
+              {t("Các tính năng đang được phát triển")}
+            </p>
+
+            <div className="flex flex-col gap-3">
+              {ROADMAP.map((sec) => (
+                <div key={sec.group} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                  <p className="mb-1.5 text-sm font-semibold text-slate-800">
+                    <span className="mr-1.5">{sec.emoji}</span>
+                    {sec.group}
+                  </p>
+                  <ul className="flex flex-col gap-1.5">
+                    {sec.items.map((it, i) => (
+                      <li key={i} className="flex gap-2 text-xs leading-snug text-slate-600">
+                        <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                        <span>{it}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+
+            <p className="mt-4 text-center text-[11px] text-slate-400">
+              {t("Cảm ơn bạn đã dùng Affree 💚")}
+            </p>
+          </div>
+        </div>
+      )}
+
+      <main className="mx-auto flex max-w-6xl flex-col gap-4 px-4 pb-5 pt-0">
+        {!userLoc && !geoDismissed && !selected && (
+          <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5">
+            <span className="text-sm">📍</span>
+            <p className="min-w-0 flex-1 truncate text-xs font-medium text-emerald-800">
+              {geoState === "error"
+                ? t("Trình duyệt đang chặn quyền vị trí — mở cài đặt site rồi thử lại.")
+                : t("Bật định vị để xem cửa hàng gần bạn nhất.")}
+            </p>
+            <button
+              onClick={locate}
+              disabled={geoState === "locating"}
+              className="shrink-0 rounded-full bg-emerald-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-60"
+            >
+              {geoState === "locating" ? t("Đang định vị…") : t("Bật định vị")}
+            </button>
+            <button
+              onClick={() => setLocOpen(true)}
+              className="hidden shrink-0 rounded-full border border-emerald-300 px-3 py-1 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100 sm:inline"
+            >
+              {t("Nhập địa chỉ")}
+            </button>
+            <button
+              onClick={() => setGeoDismissed(true)}
+              title={t("Bỏ qua")}
+              className="shrink-0 rounded-full p-1 text-emerald-700 hover:bg-emerald-100"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+        )}
+        <section className={`min-w-0 ${mobileView === "map" ? "hidden lg:block" : ""}`}>
+          {!selected && !activeTep && !activeBrand && !activeCat && !activeChain && (
+            <div
+              className="sticky z-20 -mx-4 mb-1 bg-slate-50 px-4 pb-2 pt-1"
+              style={{ top: headerH }}
+            >
+            <div className="relative">
+              <svg
+                className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-slate-400"
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+              >
+                <circle cx="11" cy="11" r="7" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                value={query}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setQuery(v);
+                  setSelected(null);
+                  // Tìm kiếm = TOÀN BỘ catalog. Bỏ mọi bộ lọc tệp/ngành hàng/lọc-nhanh đang bật
+                  // để kết quả (vd "sữa tắm") không bị "kẹt" trong bộ lọc cũ — lỗi tìm-kiếm đa vùng
+                  // khi đổi VN ↔ Canada rồi gõ lại không ra sản phẩm.
+                  if (v.trim()) {
+                    setActiveTep(null);
+                    setActiveCat(null);
+                    setActiveService(null);
+                    setQuickFilter(null);
+                  }
+                }}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setTimeout(() => setSearchFocused(false), 120)}
+                placeholder={t("Tìm sản phẩm (vd: sữa, tã, dầu ăn, gạo…)")}
+                className="w-full rounded-2xl border-2 border-slate-200 bg-white py-3.5 pl-12 pr-4 text-base shadow-sm outline-none transition focus:border-emerald-500 focus:shadow-md focus:ring-4 focus:ring-emerald-100"
+              />
+              {searchFocused && query.trim() && matches.length > 0 && (
+                <ul className="absolute z-20 mt-1.5 max-h-80 w-full overflow-auto rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
+                  {matches.slice(0, 6).map((p) => (
+                    <li key={p.id}>
+                      <button
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          if (canCompare(p)) openProduct(p);
+                          else openBuyForm(p);
+                          setSearchFocused(false);
+                        }}
+                        className="flex w-full items-center gap-3 px-3 py-2 text-left hover:bg-slate-50"
+                      >
+                        <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white">
+                          <ProductThumb product={p} size={36} contain />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium text-slate-800">
+                            {productLabel(lang, p.name)}
+                          </span>
+                          <span className="block truncate text-xs text-slate-400">
+                            {p.brand} · {unitLabel(lang, p.unit)}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            </div>
+          )}
+
+          {/* Bản đồ inline dưới search bar — thu gọn/mở rộng, không full-screen */}
+          {!selected && !activeTep && !activeBrand && !activeCat && !activeChain && userLoc && mapOpen && mobileView !== "map" && (
+            <div className="isolate mb-3 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              {/* Header: hàng 1 = địa chỉ (chạy) + nút thu gọn · hàng 2 = chip bán kính */}
+              <div className="border-b border-slate-100 px-3 py-2">
+                <div className="flex items-center gap-2">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#10b981" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
+                  <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/>
+                </svg>
+                <MarqueeText className="text-xs font-medium text-slate-600">
+                  {userAddr || t("Vị trí của bạn")}
+                </MarqueeText>
+                <button
+                  type="button"
+                  onClick={() => setMapOpen(false)}
+                  aria-label={t("Thu gọn bản đồ")}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="m18 15-6-6-6 6"/></svg>
+                </button>
+                </div>
+                <div className="mt-1.5 flex items-center gap-1 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {[0.05, 0.1, 0.15, 0.3, 0.5, 0.7, 1].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setRadiusKm((cur) => (cur === r ? null : r))}
+                      className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] transition ${
+                        radiusKm === r
+                          ? "border-emerald-600 bg-emerald-600 text-white"
+                          : "border-slate-200 bg-white text-slate-500 hover:border-slate-300"
+                      }`}
+                    >
+                      {r < 1 ? `${Math.round(r * 1000)}m` : "1km"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {/* Map area */}
+              <div className="h-64 overflow-hidden rounded-b-xl sm:h-80">
+                <MapView
+                  center={center}
+                  userLoc={userLoc}
+                  userAddr={userAddr}
+                  markers={markers}
+                  radiusKm={radiusKm}
+                  onStorePick={setStoreProducts}
+                  lang={lang}
+                />
+              </div>
+            </div>
+          )}
+          {!selected && !activeTep && !activeBrand && !activeCat && !activeChain && userLoc && !mapOpen && mobileView !== "map" && (
+            <button
+              type="button"
+              onClick={() => setMapOpen(true)}
+              className="mb-3 flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-2.5 text-sm font-medium text-slate-600 shadow-sm transition hover:border-emerald-300 hover:bg-emerald-50"
+            >
+              🗺️ {t("Xem bản đồ quanh đây")}
+            </button>
+          )}
+
+          {/* #8: GIỮ khi đang gõ tìm; ẨN khi xem 1 danh mục (trang "Xem tất cả") cho gọn. */}
+          {!selected && !activeTep && !activeCat && !activeBrand && !activeChain && !quickFilter && (
+            <div className="py-2">
+              <div className="mb-2 flex items-baseline justify-between">
+                <h2 className="text-base font-bold text-slate-800 sm:text-lg">{t("Dịch vụ quanh đây")}</h2>
+                <span className="text-[11px] text-slate-400">{t("Mua sắm · nhà đất · dịch vụ")}</span>
+              </div>
+              <div className="relative">
+                {svcArrows.left && (
+                  <button
+                    type="button"
+                    aria-label={t("Cuộn về trước")}
+                    onClick={() => svcScrollRef.current?.scrollBy({ left: -(svcScrollRef.current?.clientWidth ?? 260), behavior: "smooth" })}
+                    className="absolute left-0 top-[34px] z-10 flex h-8 w-8 items-center justify-center rounded-full bg-white text-lg text-slate-600 shadow-md ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  >
+                    ‹
+                  </button>
+                )}
+                <div
+                  ref={svcScrollRef}
+                  onScroll={updateSvcArrows}
+                  className="flex gap-4 overflow-x-auto scroll-smooth px-0.5 pb-2 pt-1 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                >
+                  {services.map((s) => {
+                    const active =
+                      s.kind === "filter" && s.cat ? activeTep === s.cat : activeService === s.key;
+                    return (
+                      <button
+                        key={s.key}
+                        onClick={() => openService(s)}
+                        className={`group relative flex shrink-0 flex-col items-center gap-1.5 rounded-2xl px-1.5 py-1.5 transition ${
+                          active
+                            ? "bg-emerald-50 ring-2 ring-emerald-300"
+                            : "hover:-translate-y-0.5"
+                        }`}
+                      >
+                        <span
+                          // Viền 2px = màu đậm của tint (border-current dùng text-X-700 trong s.tint),
+                          // kèm quầng sáng nhấp nháy cùng màu → đồng bộ hiệu ứng với thẻ Nhãn tài trợ.
+                          className={`flex h-20 w-20 items-center justify-center overflow-hidden rounded-2xl border border-current/40 text-5xl transition group-hover:scale-105 ${s.tint}`}
+                        >
+                          {(() => {
+                            const sp = catalog?.sponsors?.find(
+                              (sp) => sp.logo && sp.name.toLowerCase() === s.label.toLowerCase(),
+                            );
+                            return sp ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img src={sp.logo} alt={s.label} className="h-full w-full object-cover" />
+                            ) : (
+                              s.emoji
+                            );
+                          })()}
+                        </span>
+                        {s.kind === "link" && (
+                          <span
+                            title={t("Mở trang dịch vụ bên ngoài")}
+                            className="absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-white text-[9px] font-bold text-slate-400 shadow-sm ring-1 ring-slate-200"
+                          >
+                            ↗
+                          </span>
+                        )}
+                        <span
+                          className={`w-20 line-clamp-2 text-center text-[13px] font-medium leading-tight ${
+                            active ? "text-emerald-700" : "text-slate-600"
+                          }`}
+                        >
+                          {t(catLabel(lang, s.label))}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {svcArrows.right && (
+                  <button
+                    type="button"
+                    aria-label="Cuộn tiếp"
+                    onClick={() => svcScrollRef.current?.scrollBy({ left: svcScrollRef.current?.clientWidth ?? 260, behavior: "smooth" })}
+                    className="absolute right-0 top-[34px] z-10 flex h-8 w-8 items-center justify-center rounded-full bg-white text-lg text-slate-600 shadow-md ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  >
+                    ›
+                  </button>
+                )}
+              </div>
+
+            </div>
+          )}
+
+          {/* Nhãn tài trợ — KHUNG RIÊNG, tách khỏi "Dịch vụ quanh đây". Cấu hình ở tab "Nhãn tài trợ". */}
+          {/* Ẩn khi đang xem 1 danh mục/lọc (trang "Xem tất cả") — chỉ hiện ở trang chủ. */}
+          {!selected && !activeTep && !activeCat && !activeBrand && !activeChain && !quickFilter && catalog?.sponsors?.length ? (
+            <div className="py-2">
+              <div className="mb-2 flex items-baseline justify-between">
+                <h2 className="text-base font-bold text-slate-800 sm:text-lg">{t("Nhãn tài trợ - Nhãn phổ biến")}</h2>
+                <span className="text-[11px] text-slate-400">{t("Nhãn của nhà mình & nhãn phổ biến")}</span>
+              </div>
+              <div className="relative">
+                {sponsorArrows.left && (
+                  <button
+                    type="button"
+                    aria-label={t("Cuộn về trước")}
+                    onClick={() => sponsorScrollRef.current?.scrollBy({ left: -(sponsorScrollRef.current?.clientWidth ?? 260), behavior: "smooth" })}
+                    className="absolute left-0 top-10 z-10 flex h-8 w-8 items-center justify-center rounded-full bg-white text-lg text-slate-600 shadow-md ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  >
+                    ‹
+                  </button>
+                )}
+                <div
+                  ref={sponsorScrollRef}
+                  onScroll={updateSponsorArrows}
+                  className="flex gap-4 overflow-x-auto scroll-smooth px-3 pb-2 pt-4 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                >
+                {catalog.sponsors.map((sp) => {
+                  const isSponsor = sp.kind === "sponsor";
+                  // Màu nền logo (tự dò hoặc override) → viền lấy bản ĐẬM cùng màu; quầng sáng lấy màu brand.
+                  const fill = SPONSOR_FILL_OVERRIDES[sp.name] || sponsorFill[sp.name] || "";
+                  const cls =
+                    "group flex shrink-0 flex-col items-center justify-start gap-1.5 transition hover:-translate-y-0.5 active:scale-95";
+                  const inner = (
+                    <>
+                      {/* THẺ TRẮNG bo rounded-2xl + viền + shadow nhẹ — đồng phong cách
+                          tuoixanhnhanhngon.mualoibanloi.com. Logo nằm trong thẻ, GÓC VUÔNG (không
+                          tự bo) để giữ nguyên hình dáng gốc; bo góc thuộc THẺ chứ không thuộc ảnh. */}
+                      {/* THẺ TRẮNG vuông, đồng kích thước — phong cách reference (ảnh user gửi):
+                          logo tự dò + trim lề rỗng (TrimmedLogo) để hiển thị "nguyên hình"
+                          ở giữa thẻ, có khoảng đệm tự nhiên quanh logo, không méo/crop. */}
+                      <span className="relative">
+                        <span
+                          className="flex h-20 w-20 items-center justify-center overflow-hidden rounded-2xl border shadow-sm transition group-hover:shadow-md"
+                          // Vuông 80×80 đồng kích thước với tile 'Dịch vụ quanh đây' để 2 section
+                          // đồng phong cách. Logo tự dò màu nền brand + trim lề rỗng (TrimmedLogo).
+                          // Viền 2px = bản ĐẬM của màu nền (tím→tím đậm…); color = màu brand cho quầng sáng nhấp nháy.
+                          style={{
+                            backgroundColor: fill || "#ffffff",
+                            // Viền NHẠT (alpha thấp) để dịu mắt; inset glow/quầng sáng vẫn dùng màu đậm
+                            // (currentColor bên dưới) nên viền vẫn tan mềm vào nền.
+                            borderColor: fill ? rgbaColor(darkenColor(fill), 0.4) : "rgba(148,163,184,0.5)",
+                            color: fill ? darkenColor(fill) : "#94a3b8",
+                          }}
+                        >
+                          {sp.logo ? (
+                            <TrimmedLogo
+                              src={sp.logo}
+                              alt={sp.name}
+                              className="h-full w-full object-contain"
+                              keyOutWhite={!!SPONSOR_FILL_OVERRIDES[sp.name]}
+                              onResult={({ fillColor }) => {
+                                if (fillColor) setSponsorFill((m) => (m[sp.name] === fillColor ? m : { ...m, [sp.name]: fillColor }));
+                              }}
+                            />
+                          ) : (
+                            <span className="text-3xl font-bold text-slate-500">
+                              {sp.name.slice(0, 1)}
+                            </span>
+                          )}
+                        </span>
+                        <span
+                          className={`pointer-events-none absolute -right-2 -top-2 rounded-sm px-1 py-px text-[9px] font-medium leading-tight shadow-sm ${
+                            isSponsor
+                              ? "bg-amber-100 text-amber-600"
+                              : "bg-emerald-100 text-emerald-600"
+                          }`}
+                        >
+                          {isSponsor ? t("Tài trợ") : t("Phổ biến")}
+                        </span>
+                      </span>
+                      <span
+                        className="block min-h-[2rem] line-clamp-2 text-center text-[12px] font-medium leading-tight text-slate-600 group-hover:text-emerald-700"
+                        style={{
+                          width: sponsorAspect[sp.name]
+                            ? `${Math.max(64, Math.min(160, Math.round(80 * sponsorAspect[sp.name])))}px`
+                            : "96px",
+                        }}
+                      >
+                        {sp.name}
+                      </span>
+                    </>
+                  );
+                  // Click sponsor:
+                  //  - sp.link là URL ngoài (khác host) → mở tab mới.
+                  //  - sp.link là URL nội bộ `/<slug>` mà <slug> = chain key (vd /astrabean) →
+                  //    mở TRANG CHUỖI (activeChain), bỏ qua lọc country để hiện cả SP nước ngoài.
+                  //  - Trống / nội bộ không phải chain → fallback lọc theo brand (như cũ).
+                  return (
+                    <button
+                      key={sp.name}
+                      type="button"
+                      onClick={() => {
+                        setActiveTep(null);
+                        setActiveCat(null);
+                        setQuickFilter(null);
+                        setQuery("");
+                        setSelected(null);
+                        setPage(1);
+                        const link = (sp.link || "").trim();
+                        if (link) {
+                          // Parse URL để lấy pathname. URL có thể là tuyệt đối (vd
+                          // "https://gia-quanh-day.vercel.app/astrabean") hoặc tương đối
+                          // ("/astrabean") — cả 2 đều cần coi là NỘI BỘ nếu slug đầu là chain.
+                          // Trước đây: cross-origin → window.open(_blank) → mất sản phẩm.
+                          let urlPath: string | null = null;
+                          let crossOrigin = false;
+                          try {
+                            const u = new URL(link, window.location.origin);
+                            urlPath = u.pathname;
+                            crossOrigin = u.origin !== window.location.origin;
+                          } catch {
+                            if (link.startsWith("/")) urlPath = link;
+                          }
+                          const slug = urlPath?.split("/").filter(Boolean)[0];
+                          // Ưu tiên match CHAIN bất kể origin: nhãn tài trợ trỏ tới
+                          // /<chain-slug> luôn mở trang chuỗi trong app (kể cả link
+                          // tuyệt đối tới domain prod khi đang chạy local).
+                          if (slug) {
+                            const chain = findChainBySlug(slug);
+                            if (chain) {
+                              setActiveBrand(null);
+                              setActiveChain(chain);
+                              return;
+                            }
+                          }
+                          // Không phải chain mà cross-origin → mở tab mới (giữ hành vi cũ).
+                          if (crossOrigin) {
+                            window.open(link, "_blank", "noopener,noreferrer");
+                            return;
+                          }
+                        }
+                        // Fallback cuối: nếu TÊN nhãn tài trợ trùng tên một CHUỖI đã khai báo
+                        // (vd "Astra Bean" → chain key "astrabean") → ưu tiên mở trang CHUỖI
+                        // để hiện đầy đủ sản phẩm bất kể country. Tránh tình trạng "khi thì
+                        // ra brand 0 sp / khi thì ra chuỗi 40 sp" do `sp.link` rỗng/khác slug.
+                        const chainByName = findChainBySlug(sp.name);
+                        if (chainByName) {
+                          setActiveBrand(null);
+                          setActiveChain(chainByName);
+                          return;
+                        }
+                        setActiveChain(null);
+                        setActiveBrand(sp.name);
+                      }}
+                      title={sp.name}
+                      className={cls}
+                    >
+                      {inner}
+                    </button>
+                  );
+                })}
+                </div>
+                {sponsorArrows.right && (
+                  <button
+                    type="button"
+                    aria-label="Cuộn tiếp"
+                    onClick={() => sponsorScrollRef.current?.scrollBy({ left: sponsorScrollRef.current?.clientWidth ?? 260, behavior: "smooth" })}
+                    className="absolute right-0 top-10 z-10 flex h-8 w-8 items-center justify-center rounded-full bg-white text-lg text-slate-600 shadow-md ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  >
+                    ›
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {/* Mục TÚI GHÉP · TÚI ĐÔI — combo nhiều SP đơn, giá combo, có thể đa chain. Nguồn: tab "Tui" 1sZTv / seed. */}
+          {/* #8/#9: GIỮ khi tìm (gợi ý "Giá hời liên quan"); ẨN khi xem 1 danh mục (trang "Xem tất cả"). */}
+          {!selected && !activeTep && !activeCat && !activeBrand && !activeChain && !quickFilter && (areaDeals.length > 0 || dealsRadiusKm != null) && (
+            <div className="mt-3 rounded-2xl border-2 border-amber-200 bg-gradient-to-br from-amber-50 to-white p-3 shadow-sm sm:p-4">
+              <div className="mb-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-base font-bold text-slate-800 sm:text-lg">
+                  <span className="animate-fire mr-0.5">🔥</span>{query.trim() ? t("Giá hời liên quan") : t("Giá hời quanh đây")}
+                </h2>
+                <span className="text-[11px] text-slate-400">
+                  {t("so giá nhiều nơi · bật vị trí để ưu tiên gần bạn")}
+                </span>
+              </div>
+              {userLoc && (
+                <div className="mb-2 flex items-center gap-1 overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {[0.5, 1, 2, 3, 5].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setDealsRadiusKm((cur) => (cur === r ? null : r))}
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] transition ${
+                        dealsRadiusKm === r
+                          ? "border-amber-500 bg-amber-500 text-white"
+                          : "border-slate-200 bg-white text-slate-500 hover:border-slate-300"
+                      }`}
+                    >
+                      {r < 1 ? `${Math.round(r * 1000)}m` : `${r}km`}
+                    </button>
+                  ))}
+                  {dealsRadiusKm != null && (
+                    <button
+                      type="button"
+                      onClick={() => setDealsRadiusKm(null)}
+                      className="shrink-0 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-400 hover:border-slate-300"
+                    >
+                      &times;
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className="relative">
+                {dealArrows.left && (
+                  <button
+                    type="button"
+                    aria-label={t("Cuộn về trước")}
+                    onClick={() => dealScrollRef.current?.scrollBy({ left: -(dealScrollRef.current?.clientWidth ?? 260), behavior: "smooth" })}
+                    className="absolute left-0 top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-white text-lg text-slate-600 shadow-md ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  >
+                    ‹
+                  </button>
+                )}
+                {areaDeals.length === 0 && dealsRadiusKm != null && (
+                  <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-amber-200 bg-amber-50/40 px-4 py-6 text-center">
+                    <span className="text-2xl">🔎</span>
+                    <p className="text-sm font-medium text-amber-800">
+                      {t("Chưa có giá hời nào trong {r}", { r: dealsRadiusKm < 1 ? `${Math.round(dealsRadiusKm * 1000)}m` : `${dealsRadiusKm}km` })}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setDealsRadiusKm(null)}
+                      className="rounded-full bg-amber-500 px-3 py-1 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-600"
+                    >
+                      {t("Bỏ giới hạn bán kính")}
+                    </button>
+                  </div>
+                )}
+                <div
+                  ref={dealScrollRef}
+                  onScroll={updateDealArrows}
+                  className={`flex gap-3 overflow-x-auto scroll-smooth px-0.5 py-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${areaDeals.length === 0 ? "hidden" : ""}`}
+                >
+                  {areaDeals.map((d) => (
+                    <div
+                      key={d.product.id}
+                      className="group relative flex w-36 shrink-0 flex-col rounded-xl border border-slate-200 bg-white p-2.5 text-left transition duration-200 hover:-translate-y-1 hover:border-emerald-500 sm:w-40"
+                    >
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => { e.stopPropagation(); setInfoProduct(d.product); }}
+                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); setInfoProduct(d.product); } }}
+                        aria-label={t("Xem thông tin & chứng nhận")}
+                        title={t("Xem thông tin & chứng nhận")}
+                        className="absolute right-1.5 top-1 z-10 cursor-pointer text-[10px] font-semibold leading-none text-slate-400 transition hover:text-slate-700"
+                      >
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><path d="M12 16v-4" /><path d="M12 8h.01" /></svg>
+                      </span>
+                      <div className="mb-1.5 flex min-h-[20px] flex-wrap items-start gap-1">
+                        <span className="rounded-md bg-rose-600 px-1.5 py-0.5 text-[11px] font-bold text-white shadow-sm">
+                          -{Math.round(d.disc * 100)}%
+                        </span>
+                      </div>
+                      <div className="mb-1.5 flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg bg-white">
+                        <ProductThumb product={d.product} fill />
+                      </div>
+                      <div className="min-h-[2.25rem] text-xs font-medium leading-tight text-slate-700">
+                        {d.product.name}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-baseline gap-x-1.5">
+                        <span className="text-sm font-bold text-rose-600">{formatMoney(d.now, d.currency)}</span>
+                        <span className="text-[11px] text-slate-400 line-through">{formatMoney(d.was, d.currency)}</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] font-medium text-emerald-600">
+                        {t("Tiết kiệm {x}", { x: formatMoney(d.save, d.currency) })}
+                      </div>
+                      <div className="mt-1 min-h-[16px] text-[11px] text-slate-500">
+                        {d.storeName && <MarqueeText>{`🛒 ${d.storeName}`}</MarqueeText>}
+                      </div>
+                      <div className="mt-0.5 min-h-[16px] line-clamp-1 text-[11px] font-medium text-emerald-600">
+                        {d.km != null && <>📍 {t("cách bạn {km} km", { km: d.km.toFixed(1) })}</>}
+                      </div>
+                      <div className="mt-auto pt-2 flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); addToCart(d.product); }}
+                          className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-300 bg-amber-50 text-lg font-bold text-amber-600 hover:bg-amber-100"
+                        >
+                          +
+                          {cartQtyFor(d.product.id) > 0 && (
+                            <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-amber-500 px-0.5 text-[10px] font-bold text-white">
+                              {cartQtyFor(d.product.id)}
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); openBuyAgent(d.product); }}
+                          className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-amber-500 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-600"
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <circle cx="9" cy="21" r="1" /><circle cx="20" cy="21" r="1" />
+                            <path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6" />
+                          </svg>
+                          {t("Mua ngay")}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {dealArrows.right && (
+                  <button
+                    type="button"
+                    aria-label={t("Cuộn tiếp")}
+                    onClick={() => dealScrollRef.current?.scrollBy({ left: dealScrollRef.current?.clientWidth ?? 260, behavior: "smooth" })}
+                    className="absolute right-0 top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-white text-lg text-slate-600 shadow-md ring-1 ring-slate-200 transition hover:bg-slate-50"
+                  >
+                    ›
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Thanh bán kính đã chuyển vào header của map section bên dưới */}
+
+
+          {source && source.startsWith("seed") && (
+            <p className="mt-2 text-xs text-slate-400">
+              {t("Nguồn dữ liệu:")} <b>{t("data mẫu")}</b> {t("· không đọc được sheet, đang dùng tạm dữ liệu mẫu.")}
+            </p>
+          )}
+
+          {!selected && (
+            <>
+              {/* ── Flat mode: search / quickFilter / activeTep / activeCat / activeBrand / activeChain (URL-driven) ── */}
+              {(query.trim() || quickFilter || activeTep || activeCat || activeBrand || activeChain) && (
+                <>
+                  <div
+                    className="sticky top-[64px] z-[1900] -mx-4 mb-5 flex items-center justify-between gap-2 border-b border-slate-200/70 bg-slate-50/95 px-4 py-3 backdrop-blur sm:top-[68px]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <button
+                        onClick={() => {
+                          // Đang xem dọc 1 cửa hàng TRONG 1 danh mục → quay về danh sách gom-theo-cửa-hàng
+                          // của danh mục đó (chỉ bỏ lọc cửa hàng), thay vì về thẳng trang chủ.
+                          if (activeChain && (activeCat || activeTep)) { setActiveChain(null); setPage(1); window.scrollTo(0, 0); return; }
+                          setActiveTep(null); setActiveCat(null); setActiveBrand(null); setActiveChain(null); setQuickFilter(null); setQuery(""); setPage(1);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 shadow-sm transition hover:bg-slate-50 active:scale-95"
+                        aria-label={t("Quay lại")}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M15 18l-6-6 6-6"/>
+                        </svg>
+                        {t("Quay lại")}
+                      </button>
+                      <span className="flex min-w-0 flex-col">
+                      <h2 className="flex min-w-0 flex-wrap items-center gap-2 text-base font-semibold text-slate-800">
+                        {activeBrand && activeCat
+                          ? `${activeBrand} · ${prettyCat(catLabel(lang, activeCat))}`
+                          : activeBrand
+                          ? activeBrand
+                          : activeChain && (activeCat || activeTep)
+                          ? `${chainLabel(activeChain)} · ${prettyCat(catLabel(lang, (activeCat || activeTep)!))}`
+                          : activeChain
+                          ? chainLabel(activeChain)
+                          : activeCat && !activeTep
+                          ? prettyCat(catLabel(lang, activeCat))
+                          : activeTep && !query
+                          ? (isFoodGroup(activeTep) && mealTitle ? mealTitle : prettyCat(catLabel(lang, activeTep)))
+                          : query
+                          ? t("Kết quả")
+                          : quickFilter
+                          ? t(QUICK_FILTERS.find((q) => q.key === quickFilter)!.label)
+                          : t("Kết quả")}
+                        {activeBrand && (
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                            {t("Nhãn hàng")}
+                          </span>
+                        )}
+                        {activeChain && !activeBrand && (
+                          <span
+                            className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            style={{ backgroundColor: `${chainColor(activeChain)}22`, color: chainColor(activeChain) }}
+                          >
+                            {t("Cửa hàng")}
+                          </span>
+                        )}
+                        {quickFilter === "hot" && areaName && !query && (
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+                            📍 {areaName}
+                          </span>
+                        )}
+                      </h2>
+                      {/* Sub-title: "Bán tại: <Chuỗi>" khi sp đang xem chủ yếu từ 1 chuỗi
+                          (Mục đích: vào /nganh/do-uong toàn sp Circle K → user thấy ngay
+                          nguồn bán). Ẩn khi đã filter theo chuỗi (header chính đã hiện tên). */}
+                      {dominantChain && !activeChain && (
+                        <span className="mt-0.5 truncate text-[11px] font-medium text-slate-500">
+                          {t("Bán tại")}:{" "}
+                          <span
+                            className="font-semibold"
+                            style={{ color: chainColor(dominantChain) }}
+                          >
+                            {chainLabel(dominantChain)}
+                          </span>
+                        </span>
+                      )}
+                      </span>
+                    </div>
+                    {catalog && (
+                      <span className="shrink-0 text-xs text-slate-400">
+                        {isTuiActive ? t("{n} túi", { n: catalog.tui!.length }) : t("{n} sản phẩm", { n: orderedMatches.length })}
+                      </span>
+                    )}
+                  </div>
+                  {isTuiActive ? (
+                  <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                    {catalog!.tui!.map((tu) => (
+                      <li key={tu.chuyenTrang + tu.maTui + tu.tenTui} className="group relative flex h-full w-full flex-col rounded-xl border-2 border-slate-200 bg-white p-3 text-left transition duration-200 hover:-translate-y-1 hover:border-emerald-500">
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => { e.stopPropagation(); setTuiInfo(tu); }}
+                          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); setTuiInfo(tu); } }}
+                          aria-label={t("Xem chi tiết sản phẩm trong túi")}
+                          title={t("Xem chi tiết sản phẩm trong túi")}
+                          className="absolute right-2 top-2 z-10 flex cursor-pointer items-center justify-center text-slate-400 transition hover:text-emerald-600"
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                        </span>
+                        <div className="mb-1.5 flex min-h-[20px] flex-wrap items-start gap-1">
+                          <span className="rounded-md bg-violet-600 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm">{loaiLabel(tu.loai)}</span>
+                        </div>
+                        <div className="relative mb-1.5 aspect-square w-full overflow-hidden rounded-lg bg-slate-50">
+                          <div className={`grid h-full w-full gap-0.5 ${tu.items.length <= 1 ? "grid-cols-1" : "grid-cols-2"}`}>
+                            {tu.items.slice(0, 4).map((it) => {
+                              const p = catalog!.products.find((x) => x.id === it.productId);
+                              return (
+                                <span key={it.productId} title={it.name} className="relative flex items-center justify-center overflow-hidden bg-white">
+                                  {p ? <ProductThumb product={p} fill /> : <span className="px-1 text-center text-[8px] font-bold leading-tight text-slate-400">{it.name.slice(0, 12)}</span>}
+                                </span>
+                              );
+                            })}
+                          </div>
+                          {tu.items.length > 4 && <span className="absolute bottom-1 right-1 rounded-md bg-slate-900/70 px-1.5 py-0.5 text-[9px] font-bold text-white">+{tu.items.length - 4}</span>}
+                        </div>
+                        <span className="line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-snug text-slate-800">{productLabel(lang, tu.tenTui)}</span>
+                        <span className="mt-0.5 truncate text-xs text-slate-400">{tu.chuyenTrang} · {tu.items.length} món</span>
+                        <span className="mt-1.5 inline-flex items-center gap-1 text-base font-bold text-rose-600">
+                          <svg className="shrink-0 text-rose-500" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20.59 13.41 13.42 20.6a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" /><circle cx="7" cy="7" r="1.2" fill="currentColor" /></svg>
+                          {formatMoney(tuiCombo(tu))}
+                        </span>
+                        <button type="button" onClick={() => addTuiToCart(tu)} className="mt-2 flex items-center justify-center gap-1 rounded-lg bg-amber-500 py-2 text-xs font-semibold text-white transition hover:bg-amber-600">
+                          🛍️ {t("Mua cả túi")}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  ) : categoryStoreView ? (
+                  <div className="flex flex-col gap-6">
+                    {storeGroups.length === 0 && (
+                      <p className="text-sm text-slate-500">{t("Không tìm thấy sản phẩm phù hợp.")}</p>
+                    )}
+                    {storeGroups.map(({ chain, products }) => (
+                      <section key={chain}>
+                        <div className="mb-2.5 flex items-center justify-between gap-2">
+                          <h3 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-slate-700">
+                            <span
+                              className="inline-flex shrink-0 items-center rounded-full px-2.5 py-0.5 text-xs font-bold"
+                              style={{ backgroundColor: `${chainColor(chain)}22`, color: chainColor(chain) }}
+                            >
+                              {chainLabel(chain)}
+                            </span>
+                            <span className="shrink-0 text-xs font-normal text-slate-400">{t("{n} sản phẩm", { n: products.length })}</span>
+                          </h3>
+                          <button
+                            onClick={() => { setActiveChain(chain); setSelected(null); setPage(1); window.scrollTo(0, 0); }}
+                            className="shrink-0 text-xs font-medium text-emerald-600 hover:underline"
+                          >
+                            {t("Xem tất cả →")}
+                          </button>
+                        </div>
+                        <ScrollRow className="flex gap-3 overflow-x-auto scroll-smooth pt-1 pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                          {products.slice(0, 12).map((p) => {
+                            const st = priceStats.get(p.id);
+                            const tags = recoTags.get(p.id) ?? [];
+                            const compare = canCompare(p);
+                            return (
+                              <div key={p.id} className="w-36 shrink-0 sm:w-40">
+                                <div
+                                  className="group relative flex h-full w-full flex-col rounded-xl border-2 border-slate-200 bg-white p-3 text-left transition duration-200 hover:-translate-y-1 hover:border-emerald-500"
+                                >
+                                  <div className="mb-3 flex flex-wrap items-start gap-1 empty:mb-0">
+                                    {tags.map((tag) => (
+                                      <span key={tag.key} className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold shadow-sm ${tag.cls}`}>{tag.label}</span>
+                                    ))}
+                                  </div>
+                                  <div className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg bg-white">
+                                    <ProductThumb product={p} fill />
+                                  </div>
+                                  <span
+                                    role="button"
+                                    tabIndex={0}
+                                    onClick={(e) => { e.stopPropagation(); setInfoProduct(p); }}
+                                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); setInfoProduct(p); } }}
+                                    aria-label={t("Xem thông tin & chứng nhận")}
+                                    title={t("Xem thông tin & chứng nhận")}
+                                    className="absolute right-1.5 top-1 z-10 cursor-pointer text-[10px] font-semibold leading-none text-slate-400 transition hover:text-slate-700"
+                                  >
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><path d="M12 16v-4" /><path d="M12 8h.01" /></svg>
+                                  </span>
+                                  <span className="mb-1.5 block h-[10px]" />
+                                  <span className="line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-snug text-slate-800">{productLabel(lang, p.name)}</span>
+                                  <MarqueeText grow={false} className="mt-0.5 text-xs text-slate-400">{`${p.brand} · ${unitLabel(lang, p.unit)}`}</MarqueeText>
+                                  {st && st.stores > 0 ? (
+                                    <>
+                                      <span className="mt-1.5 inline-flex items-center gap-1 text-sm font-bold text-rose-600">
+                                        <svg className="shrink-0 text-rose-500" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20.59 13.41 13.42 20.6a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" /><circle cx="7" cy="7" r="1.2" fill="currentColor" /></svg>
+                                        {formatMoney(st.min, st.currency)}
+                                      </span>
+                                      {(() => {
+                                        const listed = p.listedPrice;
+                                        const km = p.discountPct ?? (listed && listed > st.min ? (listed - st.min) / listed : 0);
+                                        if (!listed || listed <= st.min) return null;
+                                        return (
+                                          <span className="mt-0.5 inline-flex items-center gap-1.5">
+                                            <span className="text-[10px] text-slate-400 line-through">{formatMoney(listed, st.currency)}</span>
+                                            {km > 0 && (
+                                              <span className="rounded bg-rose-100 px-1 py-0.5 text-[9px] font-bold text-rose-700">-{Math.round(km * 100)}%</span>
+                                            )}
+                                          </span>
+                                        );
+                                      })()}
+                                      <span className="mt-0.5 truncate text-xs text-slate-500">
+                                        {st.stores === 1 && (st.soleUrl || st.soleSource) ? (st.soleUrl ? st.soleUrl.replace(/^https?:\/\/(www\.)?/, "") : st.soleSource) : t("Có {n} nơi bán", { n: st.stores })}
+                                      </span>
+                                    </>
+                                  ) : st && st.outOfStock ? (
+                                    <span className="mt-1.5 text-xs font-medium text-red-500">{t("Hết hàng")}</span>
+                                  ) : (
+                                    <span className="mt-1.5 text-xs text-slate-400">{t("Chưa có giá")}</span>
+                                  )}
+                                  <span className="mt-auto block w-full pt-2">
+                                    {compare ? (
+                                      <span onClick={(e) => { e.stopPropagation(); openProduct(p); }} className="flex w-full items-center justify-center gap-1 rounded-lg bg-emerald-600 py-1.5 text-[11px] font-semibold text-white transition-colors duration-200 group-hover:bg-emerald-700">
+                                        {t("So sánh")}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+                                      </span>
+                                    ) : (
+                                      <span className="flex gap-1">
+                                        <span
+                                          role="button"
+                                          tabIndex={0}
+                                          onClick={(e) => { e.stopPropagation(); addToCart(p); }}
+                                          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); addToCart(p); } }}
+                                          className="relative flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-amber-300 bg-amber-50 text-base font-bold text-amber-600 hover:bg-amber-100"
+                                        >
+                                          +
+                                          {cartQtyFor(p.id) > 0 && (
+                                            <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-amber-500 px-0.5 text-[10px] font-bold text-white">
+                                              {cartQtyFor(p.id)}
+                                            </span>
+                                          )}
+                                        </span>
+                                        <span onClick={(e) => { e.stopPropagation(); openBuyAgent(p); }} className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-amber-500 py-1.5 text-[11px] font-semibold text-white transition-colors duration-200 group-hover:bg-amber-600">
+                                          {t("Mua ngay")}
+                                        </span>
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </ScrollRow>
+                      </section>
+                    ))}
+                  </div>
+                  ) : (<>
+                  <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                    {pageItems.map((p) => {
+                      const st = priceStats.get(p.id);
+                      const tags = recoTags.get(p.id) ?? [];
+                      const compare = canCompare(p);
+                      return (
+                        <li key={p.id}>
+                          <div
+                            className="group relative flex h-full w-full flex-col rounded-xl border-2 border-slate-200 bg-white p-3 text-left transition duration-200 hover:-translate-y-1 hover:border-emerald-500"
+                          >
+                            <div className="mb-3 flex flex-wrap items-start gap-1 empty:mb-0">
+                              {tags.map((tag) => (
+                                <span key={tag.key} className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold shadow-sm ${tag.cls}`}>{tag.label}</span>
+                              ))}
+                            </div>
+                            <div className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg bg-white">
+                              <ProductThumb product={p} fill />
+                            </div>
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              onClick={(e) => { e.stopPropagation(); setInfoProduct(p); }}
+                              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); setInfoProduct(p); } }}
+                              aria-label={t("Xem thông tin & chứng nhận")}
+                              title={t("Xem thông tin & chứng nhận")}
+                              className="absolute right-1.5 top-1 z-10 cursor-pointer text-[10px] font-semibold leading-none text-slate-400 transition hover:text-slate-700"
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><path d="M12 16v-4" /><path d="M12 8h.01" /></svg>
+                            </span>
+                            <span className="mb-1.5 block h-[10px]" />
+                            <span className="line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-snug text-slate-800">{productLabel(lang, p.name)}</span>
+                            <MarqueeText grow={false} className="mt-0.5 text-xs text-slate-400">{`${p.brand} · ${unitLabel(lang, p.unit)}`}</MarqueeText>
+                            {st && st.stores > 0 ? (
+                              <>
+                                <span className="mt-1.5 inline-flex items-center gap-1 text-base font-bold text-rose-600">
+                                  <svg className="shrink-0 text-rose-500" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20.59 13.41 13.42 20.6a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" /><circle cx="7" cy="7" r="1.2" fill="currentColor" /></svg>
+                                  {formatMoney(st.min, st.currency)}
+                                </span>
+                                {(() => {
+                                  const listed = p.listedPrice;
+                                  const km = p.discountPct ?? (listed && listed > st.min ? (listed - st.min) / listed : 0);
+                                  if (!listed || listed <= st.min) return null;
+                                  return (
+                                    <span className="mt-0.5 inline-flex items-center gap-1.5">
+                                      <span className="text-[11px] text-slate-400 line-through">{formatMoney(listed, st.currency)}</span>
+                                      {km > 0 && (
+                                        <span className="rounded bg-rose-100 px-1 py-0.5 text-[10px] font-bold text-rose-700">-{Math.round(km * 100)}%</span>
+                                      )}
+                                    </span>
+                                  );
+                                })()}
+                                <span className="mt-0.5 inline-flex items-center gap-1 text-xs text-slate-500">
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="21" r="1" /><circle cx="20" cy="21" r="1" /><path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6" /></svg>
+                                  {st.stores === 1 && (st.soleUrl || st.soleSource) ? (st.soleUrl ? st.soleUrl.replace(/^https?:\/\/(www\.)?/, "") : st.soleSource) : t("Có {n} nơi bán", { n: st.stores })}
+                                </span>
+                              </>
+                            ) : st && st.outOfStock ? (
+                              <span className="mt-1.5 text-sm font-medium text-red-500">{t("Hết hàng")}</span>
+                            ) : (
+                              <span className="mt-1.5 text-sm text-slate-400">{t("Chưa có giá")}</span>
+                            )}
+                            <span className="mt-auto block w-full pt-2.5">
+                              {compare ? (
+                                <span onClick={(e) => { e.stopPropagation(); openProduct(p); }} className="flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white transition-colors duration-200 group-hover:bg-emerald-700">
+                                  {t("So sánh giá")}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+                                </span>
+                              ) : (
+                                <span className="flex gap-1">
+                                  <span
+                                    role="button"
+                                    tabIndex={0}
+                                    onClick={(e) => { e.stopPropagation(); addToCart(p); }}
+                                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); addToCart(p); } }}
+                                    className="relative flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-amber-300 bg-amber-50 text-lg font-bold text-amber-600 hover:bg-amber-100"
+                                  >
+                                    +
+                                    {cartQtyFor(p.id) > 0 && (
+                                      <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-amber-500 px-0.5 text-[10px] font-bold text-white">
+                                        {cartQtyFor(p.id)}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span onClick={(e) => { e.stopPropagation(); openBuyAgent(p); }} className="flex flex-1 cursor-pointer items-center justify-center rounded-lg bg-amber-500 py-2 text-xs font-semibold text-white transition-colors duration-200 group-hover:bg-amber-600">
+                                    {t("Mua ngay")}
+                                  </span>
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        </li>
+                      );
+                    })}
+                    {catalog && orderedMatches.length === 0 && (
+                      quickFilter === "hot" && !userLoc ? (
+                        <li className="col-span-full rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-center text-sm text-slate-500">
+                          {t("Cần vị trí để xem sản phẩm bán chạy quanh bạn.")}
+                          <button onClick={locate} className="ml-2 inline-flex items-center gap-1 rounded-full bg-emerald-600 px-3 py-1 text-xs font-semibold text-white">{t("Bật vị trí")}</button>
+                        </li>
+                      ) : quickFilter === "hot" ? (
+                        <li className="col-span-full text-sm text-slate-500">{t("Chưa có sản phẩm bán chạy trong khu vực {r} km quanh bạn.", { r: radiusKm ?? 10 })}</li>
+                      ) : (
+                        <li className="col-span-full text-sm text-slate-500">{t("Không tìm thấy sản phẩm phù hợp.")}</li>
+                      )
+                    )}
+                  </ul>
+                  {totalPages > 1 && (
+                    <div className="mt-5 flex items-center justify-center gap-3">
+                      <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page <= 1} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-100 disabled:opacity-40">{t("← Trước")}</button>
+                      <span className="text-sm text-slate-500">{t("Trang {page}/{total}", { page, total: totalPages })}</span>
+                      <button onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={page >= totalPages} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-100 disabled:opacity-40">{t("Sau →")}</button>
+                    </div>
+                  )}
+                  </>)}
+                </>
+              )}
+
+              {/* ── Grouped sections: trang chủ, không search/filter ── */}
+              {!query.trim() && !quickFilter && !activeTep && !activeCat && !activeBrand && !activeChain && groupSections.map(({ name, emoji, products }) => {
+                // Ở NƯỚC NGOÀI (lang=en), catalog đã lọc theo vùng → tệp rỗng nghĩa là không có
+                // hàng bán quanh đây (vd "Giỏ tạp hóa" toàn hàng VN khi đứng ở Canada) → ẨN hẳn
+                // section cho gọn. Ở VN vẫn giữ placeholder "Chưa có sản phẩm" để người quản trị
+                // biết mà thêm hàng vào sheet.
+                if (products.length === 0 && lang === "en") return null;
+                const isExpanded = expandedGroups.has(name);
+                // Danh mục "Túi ghép - đôi - đa dạng" → render các TÚI combo dạng card giống sản phẩm.
+                const isTuiCat = !!catalog?.tui?.length && /túi ghép|túi đôi|túi.*đa dạng/i.test(name);
+                if (isTuiCat) {
+                  const tuis = catalog!.tui!;
+                  return (
+                    <section key={name} className="mt-5">
+                      <div className="mb-2.5 flex items-center justify-between">
+                        <h2 className="text-base font-bold text-slate-800 sm:text-lg">
+                          {(emoji || isMusicGroup(name)) && <span className={`mr-1 inline-block ${isMusicGroup(name) ? "animate-note" : ""}`}>{emoji || "🎵"}</span>}{isFoodGroup(name) && mealTitle ? mealTitle : catLabel(lang, name)}
+                        </h2>
+                        <button
+                          onClick={() => { setActiveTep(name); setActiveCat(null); setQuickFilter(null); setQuery(""); setSelected(null); }}
+                          className="text-xs font-medium text-emerald-600 hover:underline"
+                        >
+                          {t("Xem tất cả →")}
+                        </button>
+                      </div>
+                      <ScrollRow className="flex gap-3 overflow-x-auto scroll-smooth px-0.5 pb-2 pt-1 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                        {tuis.map((tu) => (
+                          <div
+                            key={tu.chuyenTrang + tu.maTui + tu.tenTui}
+                            className="group relative flex w-44 shrink-0 flex-col rounded-xl border-2 border-slate-200 bg-white p-3 text-left transition duration-200 hover:-translate-y-1 hover:border-emerald-500 sm:w-48"
+                          >
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              onClick={(e) => { e.stopPropagation(); setTuiInfo(tu); }}
+                              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); setTuiInfo(tu); } }}
+                              aria-label={t("Xem chi tiết sản phẩm trong túi")}
+                              title={t("Xem chi tiết sản phẩm trong túi")}
+                              className="absolute right-2 top-2 z-10 flex cursor-pointer items-center justify-center text-slate-400 transition hover:text-emerald-600"
+                            >
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                            </span>
+                            {/* Tag loại túi — dòng riêng phía trên ảnh, không che lưới SP */}
+                            <div className="mb-1.5 flex min-h-[20px] flex-wrap items-start gap-1">
+                              <span className="rounded-md bg-violet-600 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm">{loaiLabel(tu.loai)}</span>
+                            </div>
+                            {/* Ảnh TẤT CẢ sản phẩm trong túi (lưới 2 cột) */}
+                            <div className="relative mb-1.5 aspect-square w-full overflow-hidden rounded-lg bg-slate-50">
+                              <div className={`grid h-full w-full gap-0.5 ${tu.items.length <= 1 ? "grid-cols-1" : "grid-cols-2"}`}>
+                                {tu.items.slice(0, 4).map((it) => {
+                                  const p = catalog!.products.find((x) => x.id === it.productId);
+                                  return (
+                                    <span key={it.productId} title={it.name} className="relative flex items-center justify-center overflow-hidden bg-white">
+                                      {p ? <ProductThumb product={p} fill /> : <span className="px-1 text-center text-[8px] font-bold leading-tight text-slate-400">{it.name.slice(0, 12)}</span>}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                              {tu.items.length > 4 && <span className="absolute bottom-1 right-1 rounded-md bg-slate-900/70 px-1.5 py-0.5 text-[9px] font-bold text-white">+{tu.items.length - 4}</span>}
+                            </div>
+                            <span className="line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-snug text-slate-800">{productLabel(lang, tu.tenTui)}</span>
+                            <span className="mt-0.5 truncate text-xs text-slate-400">{tu.chuyenTrang} · {tu.items.length} món</span>
+                            <span className="mt-1.5 inline-flex items-center gap-1 text-base font-bold text-rose-600">
+                              <svg className="shrink-0 text-rose-500" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20.59 13.41 13.42 20.6a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" /><circle cx="7" cy="7" r="1.2" fill="currentColor" /></svg>
+                              {formatMoney(tuiCombo(tu))}
+                            </span>
+                            <button type="button" onClick={() => addTuiToCart(tu)} className="mt-2 flex items-center justify-center gap-1 rounded-lg bg-amber-500 py-2 text-xs font-semibold text-white transition hover:bg-amber-600">
+                              🛍️ {t("Mua cả túi")}
+                            </button>
+                          </div>
+                        ))}
+                      </ScrollRow>
+                    </section>
+                  );
+                }
+                return (
+                  <section key={name} className="mt-5">
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <h2 className="text-base font-bold text-slate-800 sm:text-lg">
+                        {(emoji || isMusicGroup(name)) && <span className={`mr-1 inline-block ${isMusicGroup(name) ? "animate-note" : ""}`}>{emoji || "🎵"}</span>}{isFoodGroup(name) && mealTitle ? mealTitle : catLabel(lang, name)}
+                      </h2>
+                      {products.length > 0 && (
+                        <button
+                          onClick={() => {
+                            // Mở "trang" danh mục: lọc toàn bộ sản phẩm của tệp này (tái dùng lưới + phân trang),
+                            // thay vì xổ inline. Đặt lại các bộ lọc khác + cuộn lên đầu.
+                            setActiveTep(name);
+                            setActiveCat(null);
+                            setQuickFilter(null);
+                            setQuery("");
+                            setSelected(null);
+                            // cuộn lên đầu do useEffect [activeTep] lo (sau khi layout đổi)
+                          }}
+                          className="text-xs font-medium text-emerald-600 hover:underline"
+                        >
+                          {t("Xem tất cả →")}
+                        </button>
+                      )}
+                    </div>
+                    {products.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 px-4 py-6 text-center text-xs text-slate-400">
+                        {t("Khu vực mới — chưa có sản phẩm. Thêm sản phẩm vào danh mục này từ sheet là sẽ tự xuất hiện.")}
+                      </div>
+                    ) : isExpanded ? (
+                      <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                        {products.map((p) => {
+                          const st = priceStats.get(p.id);
+                          const tags = recoTags.get(p.id) ?? [];
+                          const compare = canCompare(p);
+                          return (
+                            <li key={p.id}>
+                              <div
+                                className="group relative flex h-full w-full flex-col rounded-xl border-2 border-slate-200 bg-white p-3 text-left transition duration-200 hover:-translate-y-1 hover:border-emerald-500"
+                              >
+                                <div className="mb-3 flex flex-wrap items-start gap-1 empty:mb-0">
+                                  {tags.map((tag) => (
+                                    <span key={tag.key} className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold shadow-sm ${tag.cls}`}>{tag.label}</span>
+                                  ))}
+                                </div>
+                                <div className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg bg-white">
+                                  <ProductThumb product={p} fill />
+                                </div>
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={(e) => { e.stopPropagation(); setInfoProduct(p); }}
+                                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); setInfoProduct(p); } }}
+                                  aria-label={t("Xem thông tin & chứng nhận")}
+                                  title={t("Xem thông tin & chứng nhận")}
+                                  className="absolute right-1.5 top-1 z-10 cursor-pointer text-[10px] font-semibold leading-none text-slate-400 transition hover:text-slate-700"
+                                >
+                                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><path d="M12 16v-4" /><path d="M12 8h.01" /></svg>
+                                </span>
+                                <span className="mb-1.5 block h-[10px]" />
+                                <span className="line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-snug text-slate-800">{productLabel(lang, p.name)}</span>
+                                <MarqueeText grow={false} className="mt-0.5 text-xs text-slate-400">{`${p.brand} · ${unitLabel(lang, p.unit)}`}</MarqueeText>
+                                {st && st.stores > 0 ? (
+                                  <>
+                                    <span className="mt-1.5 inline-flex items-center gap-1 text-base font-bold text-rose-600">
+                                      <svg className="shrink-0 text-rose-500" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20.59 13.41 13.42 20.6a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" /><circle cx="7" cy="7" r="1.2" fill="currentColor" /></svg>
+                                      {formatMoney(st.min, st.currency)}
+                                    </span>
+                                    {(() => {
+                                      const listed = p.listedPrice;
+                                      const km = p.discountPct ?? (listed && listed > st.min ? (listed - st.min) / listed : 0);
+                                      if (!listed || listed <= st.min) return null;
+                                      return (
+                                        <span className="mt-0.5 inline-flex items-center gap-1.5">
+                                          <span className="text-[11px] text-slate-400 line-through">{formatMoney(listed, st.currency)}</span>
+                                          {km > 0 && (
+                                            <span className="rounded bg-rose-100 px-1 py-0.5 text-[10px] font-bold text-rose-700">-{Math.round(km * 100)}%</span>
+                                          )}
+                                        </span>
+                                      );
+                                    })()}
+                                    <span className="mt-0.5 inline-flex items-center gap-1 text-xs text-slate-500">
+                                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="21" r="1" /><circle cx="20" cy="21" r="1" /><path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6" /></svg>
+                                      {st.stores === 1 && (st.soleUrl || st.soleSource) ? (st.soleUrl ? st.soleUrl.replace(/^https?:\/\/(www\.)?/, "") : st.soleSource) : t("Có {n} nơi bán", { n: st.stores })}
+                                    </span>
+                                  </>
+                                ) : st && st.outOfStock ? (
+                                  <span className="mt-1.5 text-sm font-medium text-red-500">{t("Hết hàng")}</span>
+                                ) : (
+                                  <span className="mt-1.5 text-sm text-slate-400">{t("Chưa có giá")}</span>
+                                )}
+                                <span className="mt-auto block w-full pt-2.5">
+                                  {compare ? (
+                                    <span onClick={(e) => { e.stopPropagation(); openProduct(p); }} className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white transition-colors duration-200 group-hover:bg-emerald-700">
+                                      {t("So sánh giá")}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+                                    </span>
+                                  ) : (
+                                    <span onClick={(e) => { e.stopPropagation(); openBuyForm(p); }} className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500 py-2 text-xs font-semibold text-white transition-colors duration-200 group-hover:bg-amber-600">
+                                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="21" r="1" /><circle cx="20" cy="21" r="1" /><path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6" /></svg>
+                                      {t("Vào mua")}
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    ) : (
+                      <ScrollRow className="flex gap-3 overflow-x-auto scroll-smooth pt-1 pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                        {products.slice(0, 12).map((p) => {
+                          const st = priceStats.get(p.id);
+                          const tags = recoTags.get(p.id) ?? [];
+                          const compare = canCompare(p);
+                          return (
+                            <div key={p.id} className="w-36 shrink-0 sm:w-40">
+                              <div
+                                className="group relative flex h-full w-full flex-col rounded-xl border-2 border-slate-200 bg-white p-3 text-left transition duration-200 hover:-translate-y-1 hover:border-emerald-500"
+                              >
+                                <div className="mb-3 flex flex-wrap items-start gap-1 empty:mb-0">
+                                  {tags.map((tag) => (
+                                    <span key={tag.key} className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold shadow-sm ${tag.cls}`}>{tag.label}</span>
+                                  ))}
+                                </div>
+                                <div className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg bg-white">
+                                  <ProductThumb product={p} fill />
+                                </div>
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={(e) => { e.stopPropagation(); setInfoProduct(p); }}
+                                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); setInfoProduct(p); } }}
+                                  aria-label={t("Xem thông tin & chứng nhận")}
+                                  title={t("Xem thông tin & chứng nhận")}
+                                  className="absolute right-1.5 top-1 z-10 cursor-pointer text-[10px] font-semibold leading-none text-slate-400 transition hover:text-slate-700"
+                                >
+                                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><path d="M12 16v-4" /><path d="M12 8h.01" /></svg>
+                                </span>
+                                <span className="mb-1.5 block h-[10px]" />
+                                <span className="line-clamp-2 min-h-[2.5rem] text-sm font-medium leading-snug text-slate-800">{productLabel(lang, p.name)}</span>
+                                <MarqueeText grow={false} className="mt-0.5 text-xs text-slate-400">{`${p.brand} · ${unitLabel(lang, p.unit)}`}</MarqueeText>
+                                {st && st.stores > 0 ? (
+                                  <>
+                                    <span className="mt-1.5 inline-flex items-center gap-1 text-sm font-bold text-rose-600">
+                                      <svg className="shrink-0 text-rose-500" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20.59 13.41 13.42 20.6a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" /><circle cx="7" cy="7" r="1.2" fill="currentColor" /></svg>
+                                      {formatMoney(st.min, st.currency)}
+                                    </span>
+                                    {(() => {
+                                      const listed = p.listedPrice;
+                                      const km = p.discountPct ?? (listed && listed > st.min ? (listed - st.min) / listed : 0);
+                                      if (!listed || listed <= st.min) return null;
+                                      return (
+                                        <span className="mt-0.5 inline-flex items-center gap-1.5">
+                                          <span className="text-[10px] text-slate-400 line-through">{formatMoney(listed, st.currency)}</span>
+                                          {km > 0 && (
+                                            <span className="rounded bg-rose-100 px-1 py-0.5 text-[9px] font-bold text-rose-700">-{Math.round(km * 100)}%</span>
+                                          )}
+                                        </span>
+                                      );
+                                    })()}
+                                    <span className="mt-0.5 truncate text-xs text-slate-500">
+                                      {st.stores === 1 && (st.soleUrl || st.soleSource) ? (st.soleUrl ? st.soleUrl.replace(/^https?:\/\/(www\.)?/, "") : st.soleSource) : t("Có {n} nơi bán", { n: st.stores })}
+                                    </span>
+                                  </>
+                                ) : st && st.outOfStock ? (
+                                  <span className="mt-1.5 text-xs font-medium text-red-500">{t("Hết hàng")}</span>
+                                ) : (
+                                  <span className="mt-1.5 text-xs text-slate-400">{t("Chưa có giá")}</span>
+                                )}
+                                <span className="mt-auto block w-full pt-2">
+                                  {compare ? (
+                                    <span onClick={(e) => { e.stopPropagation(); openProduct(p); }} className="flex w-full items-center justify-center gap-1 rounded-lg bg-emerald-600 py-1.5 text-[11px] font-semibold text-white transition-colors duration-200 group-hover:bg-emerald-700">
+                                      {t("So sánh")}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+                                    </span>
+                                  ) : (
+                                    <span className="flex gap-1">
+                                      <span
+                                        role="button"
+                                        tabIndex={0}
+                                        onClick={(e) => { e.stopPropagation(); addToCart(p); }}
+                                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.stopPropagation(); addToCart(p); } }}
+                                        className="relative flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-amber-300 bg-amber-50 text-base font-bold text-amber-600 hover:bg-amber-100"
+                                      >
+                                        +
+                                        {cartQtyFor(p.id) > 0 && (
+                                          <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-amber-500 px-0.5 text-[10px] font-bold text-white">
+                                            {cartQtyFor(p.id)}
+                                          </span>
+                                        )}
+                                      </span>
+                                      <span onClick={(e) => { e.stopPropagation(); openBuyAgent(p); }} className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-amber-500 py-1.5 text-[11px] font-semibold text-white transition-colors duration-200 group-hover:bg-amber-600">
+                                        {t("Mua ngay")}
+                                      </span>
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </ScrollRow>
+                    )}
+                  </section>
+                );
+              })}
+            </>
+          )}
+
+          {selected && (
+            <div className="mt-4">
+              <button
+                onClick={() => setSelected(null)}
+                className="mb-3 text-sm text-slate-500 hover:text-slate-900"
+              >
+                {t("← Tất cả kết quả")}
+              </button>
+              <div className="lg:grid lg:grid-cols-[minmax(0,1fr)_260px] lg:items-start lg:gap-6">
+              <div className="max-w-5xl">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <ProductThumb product={selected} size={52} />
+                  <div className="min-w-0">
+                    <h2 className="flex items-center gap-1.5 text-lg font-semibold">
+                      <span className="truncate">{productLabel(lang, selected.name)}</span>
+                      <button
+                        type="button"
+                        onClick={() => setInfoProduct(selected)}
+                        title={t("Xem thông tin & chứng nhận")}
+                        aria-label={t("Xem thông tin & chứng nhận")}
+                        className="flex shrink-0 items-center justify-center text-slate-400 transition hover:text-emerald-600"
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                          <circle cx="12" cy="12" r="10" />
+                          <path d="M12 16v-4" />
+                          <path d="M12 8h.01" />
+                        </svg>
+                      </button>
+                    </h2>
+                    <p className="truncate text-sm text-slate-500">
+                      {selected.brand} · {unitLabel(lang, selected.unit)} · {t("{n} cửa hàng", { n: offers.length })}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {myAlert ? (
+                    <div className="flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 py-1 pl-2.5 pr-1 text-xs font-semibold text-emerald-700">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M20 6 9 17l-5-5" />
+                      </svg>
+                      <span className="hidden sm:inline">{t("Đã đăng ký")}</span>
+                      <button
+                        onClick={openEditAlert}
+                        title={t("Sửa số điện thoại")}
+                        className="ml-1 rounded-md p-1 text-emerald-600 transition hover:bg-emerald-100"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M12 20h9" />
+                          <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                        </svg>
+                      </button>
+                      <button
+                        onClick={deleteAlert}
+                        title={t("Huỷ đăng ký")}
+                        className="rounded-md p-1 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                        </svg>
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      onClick={() => setAlertOpen((v) => !v)}
+                      title={t("Báo khi giảm giá")}
+                      className="flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 px-3 py-1.5 text-xs font-bold text-white shadow-md shadow-amber-500/30 transition hover:from-amber-600 hover:to-orange-600 hover:shadow-lg"
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+                        <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+                      </svg>
+                      <span>{t("Báo giá giảm")}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!userLoc && (
+                <button
+                  onClick={() => setLocOpen(true)}
+                  className="mt-3 flex w-full items-center gap-2.5 rounded-xl border border-blue-100 bg-blue-50 px-3.5 py-2.5 text-left text-sm text-blue-800 transition hover:bg-blue-100"
+                >
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-blue-100 text-base">
+                    📍
+                  </span>
+                  <span>
+                    {geoState === "locating"
+                      ? t("Đang định vị…")
+                      : t("Chọn vị trí (định vị hoặc nhập địa chỉ) để xem khoảng cách tới từng cửa hàng và lọc theo bán kính.")}
+                  </span>
+                </button>
+              )}
+
+              {cheapest && maxInStock > cheapest.price && (
+                <div className="mt-3 flex w-fit max-w-full items-center gap-2.5 rounded-xl border border-emerald-100 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-800">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-base">
+                    💰
+                  </span>
+                  <span>
+                    {t("Rẻ hơn {amount} nếu mua ở {store}", { amount: formatMoney(maxInStock - cheapest.price, storeCurrency(cheapest.storeId)), store: cheapest.store.name })}
+                  </span>
+                </div>
+              )}
+
+              {alertOpen && (
+                <div
+                  className="fixed inset-0 z-[2200] flex items-center justify-center bg-slate-900/30 backdrop-blur-md p-4"
+                  onClick={() => setAlertOpen(false)}
+                >
+                  <div
+                    className="liquid-glass w-full max-w-sm rounded-3xl p-5 ring-1 ring-amber-200/70"
+                    onClick={(e) => e.stopPropagation()}
+                    style={{ WebkitBackdropFilter: "blur(32px)" }}
+                  >
+                    <div className="mb-3 flex items-start justify-between gap-3">
+                      <p className="text-sm font-medium text-amber-900">
+                        {myAlert
+                          ? `✏️ ${t("Sửa số nhận báo giá cho {name}", { name: selected.name })}`
+                          : `🔔 ${t("Để lại SĐT/Zalo, {name} giảm giá là mình báo ngay", { name: selected.name })}`}
+                      </p>
+                      <button
+                        onClick={() => setAlertOpen(false)}
+                        aria-label={t("Đóng")}
+                        className="shrink-0 rounded-lg px-2 py-1 text-lg leading-none text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    <input
+                      value={alertPhone}
+                      onChange={(e) => setAlertPhone(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && submitAlert()}
+                      type="tel"
+                      inputMode="tel"
+                      autoFocus
+                      placeholder={t("Số điện thoại / Zalo")}
+                      className="w-full rounded-lg border border-amber-300 bg-white px-3 py-2.5 text-sm outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-100"
+                    />
+                    <button
+                      onClick={submitAlert}
+                      className="mt-3 w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-amber-600"
+                    >
+                      {myAlert ? t("Lưu thay đổi") : t("Đăng ký")}
+                    </button>
+                    {myAlert && (
+                      <button
+                        onClick={deleteAlert}
+                        className="mt-2 w-full rounded-lg border border-rose-200 px-4 py-2 text-sm font-medium text-rose-600 transition hover:bg-rose-50"
+                      >
+                        {t("Huỷ đăng ký")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {displayOffers.length === 0 && offers.length === 0 && (
+                <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-6 text-center">
+                  <p className="text-sm text-slate-600">
+                    {t("Sản phẩm này chưa có nhiều nơi bán để so sánh giá.")}
+                  </p>
+                  <button
+                    onClick={() => openBuyForm(selected)}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-amber-600"
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <circle cx="9" cy="21" r="1" />
+                      <circle cx="20" cy="21" r="1" />
+                      <path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6" />
+                    </svg>
+                    {t("Vào mua")}
+                  </button>
+                </div>
+              )}
+
+              {displayOffers.length === 0 && offers.length > 0 && (
+                <div className="mt-3 rounded-xl border border-dashed border-slate-300 bg-white px-4 py-6 text-center text-sm text-slate-500">
+                  {t("Không có cửa hàng nào trong bán kính {r} km.", { r: radiusKm ?? 0 })}{" "}
+                  <button
+                    onClick={() => setRadiusKm(null)}
+                    className="font-medium text-emerald-600 hover:underline"
+                  >
+                    {t("Bỏ giới hạn bán kính")}
+                  </button>
+                </div>
+              )}
+
+              {displayOffers.length > 0 && (
+                <div className="mt-4 mb-3 flex items-center justify-between gap-3">
+                  <span className="text-sm font-medium text-slate-500">{t("Sắp xếp theo")}</span>
+                  <div className="flex overflow-hidden rounded-xl border border-slate-300 text-sm shadow-sm">
+                    <button
+                      onClick={() => setSortBy("price")}
+                      className={`flex items-center gap-1.5 px-4 py-2 font-semibold transition ${
+                        sortBy === "price" ? "bg-slate-900 text-white" : "bg-white text-slate-600 hover:bg-slate-100"
+                      }`}
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M20.59 13.41 13.42 20.6a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
+                        <circle cx="7" cy="7" r="1.2" fill="currentColor" />
+                      </svg>
+                      {t("Giá rẻ")}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setSortBy("distance");
+                        if (!userLoc) locate();
+                      }}
+                      title={userLoc ? "" : t("Bật vị trí để sắp theo khoảng cách")}
+                      className={`flex items-center gap-1.5 px-4 py-2 font-semibold transition ${
+                        sortBy === "distance" ? "bg-slate-900 text-white" : "bg-white text-slate-600 hover:bg-slate-100"
+                      }`}
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z" />
+                        <circle cx="12" cy="10" r="3" />
+                      </svg>
+                      {t("Gần nhất")}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <ul className="space-y-4">
+                {(() => {
+                  // Gom nhóm theo chain
+                  const chainMap = new Map<string, typeof displayOffers>();
+                  for (const o of displayOffers) {
+                    const key = o.store.chain;
+                    if (!chainMap.has(key)) chainMap.set(key, []);
+                    chainMap.get(key)!.push(o);
+                  }
+                  // Giữ thứ tự chain theo offer đầu tiên xuất hiện
+                  const chainOrder: string[] = [];
+                  for (const o of displayOffers) {
+                    if (!chainOrder.includes(o.store.chain)) chainOrder.push(o.store.chain);
+                  }
+
+                  return chainOrder.map((chainKey) => {
+                    const group = chainMap.get(chainKey)!;
+                    // Best = rẻ+còn hàng trước, sau đó gần nhất; fallback = index 0
+                    const best = group.find((o) => o.inStock && cheapest?.storeId === o.storeId)
+                      ?? group.find((o) => o.inStock && nearestStoreId === o.storeId)
+                      ?? group.find((o) => o.inStock)
+                      ?? group[0];
+                    const rest = group.filter((o) => o.storeId !== best.storeId);
+                    const isExpanded = expandedChains.has(chainKey);
+
+                    const renderOffer = (o: typeof best, isNested: boolean) => {
+                      const isCheapest = cheapest?.storeId === o.storeId;
+                      const isNearest = nearestStoreId === o.storeId;
+                      const diff = cheapest && o.inStock ? o.price - cheapest.price : 0;
+                      return (
+                        <div
+                          key={o.storeId}
+                          onMouseEnter={() => setHoverStore(o.storeId)}
+                          onMouseLeave={() => setHoverStore(null)}
+                          className={`relative ${isNested ? "rounded-xl border bg-white p-2.5 shadow-sm" : ""} ${
+                            isNested
+                              ? isCheapest
+                                ? "border-emerald-300"
+                                : isNearest
+                                  ? "border-blue-300"
+                                  : "border-slate-200"
+                              : ""
+                          } ${!o.inStock && isNested ? "opacity-60" : ""} transition`}
+                        >
+                          {/* Tag nổi cho chi nhánh xổ ra — style outline để phân biệt với chi nhánh chính (nền đậm chữ trắng) */}
+                          {isNested && (isCheapest || isNearest) && o.inStock && (
+                            <span className="pointer-events-none absolute -top-2 right-2.5 z-10 flex gap-1">
+                              {isCheapest && (
+                                <span className="rounded-full border border-emerald-500 bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-600 shadow-sm">
+                                  {t("Rẻ nhất")}
+                                </span>
+                              )}
+                              {isNearest && (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-blue-500 bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-blue-600 shadow-sm">
+                                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+                                  {t("Gần nhất")}
+                                </span>
+                              )}
+                            </span>
+                          )}
+                          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
+                            <div className="flex min-w-0 flex-1 items-start gap-3">
+                              <ChainBadge chain={o.store.chain} />
+                              <div className="min-w-0 flex-1">
+                                <div className="min-w-0 truncate font-semibold text-slate-900">
+                                  {o.store.name}
+                                </div>
+                                <div className="truncate text-xs text-slate-500">{o.store.address}</div>
+                                <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 font-medium ${
+                                      o.inStock ? "text-emerald-600" : "text-red-500"
+                                    }`}
+                                  >
+                                    <span
+                                      className={`h-1.5 w-1.5 rounded-full ${
+                                        o.inStock ? "bg-emerald-500" : "bg-red-400"
+                                      }`}
+                                    />
+                                    {o.inStock ? t("Còn hàng") : t("Hết hàng")}
+                                  </span>
+                                  {o.distanceKm != null && (
+                                    <>
+                                      <span className="text-slate-300">·</span>
+                                      <span className="inline-flex items-center gap-1 font-medium text-slate-600">
+                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                          <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z" />
+                                          <circle cx="12" cy="10" r="3" />
+                                        </svg>
+                                        {t("cách bạn {km} km", { km: o.distanceKm.toFixed(1) })}
+                                      </span>
+                                      <a
+                                        href={directionsUrl(o.store)}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="inline-flex items-center gap-0.5 font-medium text-blue-600 underline-offset-2 hover:text-blue-700 hover:underline"
+                                      >
+                                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                          <polyline points="9 18 15 12 9 6" />
+                                        </svg>
+                                        {t("Chỉ đường")}
+                                      </a>
+                                    </>
+                                  )}
+                                </div>
+                                {o.lastChecked && (
+                                  <div className="mt-0.5 text-[10px] font-normal text-slate-400">
+                                    ({formatCheckedAt(o.lastChecked)})
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-3 pl-[3.25rem] sm:shrink-0 sm:justify-end sm:gap-4 sm:pl-0">
+                              <div className="text-right">
+                                <div
+                                  className={`inline-flex items-center gap-1 text-lg font-extrabold tracking-tight ${
+                                    isCheapest ? "text-emerald-600" : "text-slate-900"
+                                  }`}
+                                >
+                                  <svg className={`shrink-0 ${isCheapest ? "text-emerald-500" : "text-slate-400"}`} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M20.59 13.41 13.42 20.6a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
+                                    <circle cx="7" cy="7" r="1.2" fill="currentColor" />
+                                  </svg>
+                                  {formatMoney(o.price, storeCurrency(o.storeId))}
+                                </div>
+                                {diff > 0 && (
+                                  <div className="max-w-[7.5rem] text-xs font-medium leading-snug text-slate-400">
+                                    {t("Chênh {amount}", { amount: formatMoney(diff, storeCurrency(o.storeId)) })}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                <button
+                                  onClick={() => setBuyOffer(o)}
+                                  className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-amber-500 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-amber-600"
+                                >
+                                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                    <circle cx="9" cy="21" r="1" />
+                                    <circle cx="20" cy="21" r="1" />
+                                    <path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6" />
+                                  </svg>
+                                  {t("Mua ngay")}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => { e.stopPropagation(); addToCart(o.product, o); }}
+                                  className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-300 bg-amber-50 text-xl font-bold text-amber-600 transition hover:bg-amber-100"
+                                  title={t("Thêm vào giỏ")}
+                                  aria-label={t("Thêm vào giỏ")}
+                                >
+                                  +
+                                  {cartQtyFor(o.product.id) > 0 && (
+                                    <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-amber-500 px-0.5 text-[10px] font-bold text-white">
+                                      {cartQtyFor(o.product.id)}
+                                    </span>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    };
+
+                    const isBestCheapest = cheapest?.storeId === best.storeId;
+                    const isBestNearest = nearestStoreId === best.storeId;
+
+                    return (
+                      <li
+                        key={chainKey}
+                        className={`relative rounded-2xl border transition ${
+                          isBestCheapest
+                            ? "border-emerald-300 bg-emerald-50/50 shadow-sm"
+                            : isBestNearest
+                              ? "border-blue-300 bg-blue-50/50 shadow-sm"
+                              : "border-slate-200 bg-white hover:border-slate-300 hover:shadow-sm"
+                        } ${!best.inStock ? "opacity-60" : ""}`}
+                      >
+                        {(isBestCheapest || isBestNearest) && best.inStock && (
+                          <span className="absolute -top-2.5 right-3 z-10 flex gap-1 pointer-events-none">
+                            {isBestCheapest && (
+                              <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-white shadow-sm">
+                                {t("Rẻ nhất")}
+                              </span>
+                            )}
+                            {isBestNearest && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-white shadow-sm">
+                                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+                                {t("Gần nhất")}
+                              </span>
+                            )}
+                          </span>
+                        )}
+                        <div className="p-3">
+                          {renderOffer(best, false)}
+
+                          {/* Nút xổ chi nhánh */}
+                          {rest.length > 0 && (
+                            <button
+                              onClick={() => setExpandedChains((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(chainKey)) next.delete(chainKey);
+                                else next.add(chainKey);
+                                return next;
+                              })}
+                              className="mt-2 flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+                            >
+                              <svg
+                                width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"
+                                className={`transition-transform ${isExpanded ? "rotate-180" : ""}`}
+                              >
+                                <path d="m6 9 6 6 6-6" />
+                              </svg>
+                              {isExpanded
+                                ? t("Ẩn bớt")
+                                : t("{n} chi nhánh khác", { n: rest.length })}
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Chi nhánh xổ ra — cuộn dọc trong khung giới hạn để so sánh với chi nhánh mặc định ở trên */}
+                        {isExpanded && rest.length > 0 && (
+                          <div className="border-t border-slate-100 px-3 pb-3 pt-2">
+                            <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                              {rest.map((o) => renderOffer(o, true))}
+                            </div>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  });
+                })()}
+              </ul>
+
+              {/* Map desktop — nằm trong left column để không có khoảng trống */}
+              {selected && (
+                <div className="mt-4 hidden overflow-hidden rounded-xl border border-slate-200 lg:block">
+                  {userLoc && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto border-b border-slate-100 bg-white px-3 py-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                      <span className="inline-flex shrink-0 items-center gap-1 pr-0.5 text-xs font-medium text-slate-500">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z" />
+                          <circle cx="12" cy="10" r="3" />
+                        </svg>
+                        {t("Bán kính")}
+                      </span>
+                      {[0.05, 0.1, 0.15, 0.3, 0.5, 0.7, 1].map((r) => (
+                        <button
+                          key={r}
+                          onClick={() => setRadiusKm((cur) => (cur === r ? null : r))}
+                          className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs transition ${
+                            radiusKm === r
+                              ? "border-emerald-600 bg-emerald-600 text-white"
+                              : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                          }`}
+                        >
+                          {r < 1 ? `${Math.round(r * 1000)}m` : "1km"}
+                        </button>
+                      ))}
+                      {radiusKm !== null && (
+                        <button
+                          onClick={() => setRadiusKm(null)}
+                          title={t("Hiện tất cả cửa hàng, không giới hạn bán kính")}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-xs font-medium text-rose-600 transition hover:bg-rose-100"
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M18 6 6 18M6 6l12 12" />
+                          </svg>
+                          {t("Bỏ giới hạn")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <div className="relative z-0 lg:h-[380px]">
+                    <MapView
+                      center={center}
+                      userLoc={userLoc}
+                      userAddr={userAddr}
+                      markers={markers}
+                      highlightId={hoverStore}
+                      radiusKm={radiusKm}
+                      lang={lang}
+                      onBuy={(store) => openBuyForm(selected, store)}
+                      onStorePick={setStoreProducts}
+                    />
+                  </div>
+                </div>
+              )}
+              </div>
+
+              {similar.length > 0 && (
+                <aside className="mt-8 lg:mt-0">
+                  <h3 className="mb-3 text-sm font-semibold text-slate-700">{t("Sản phẩm tương tự")}</h3>
+                  <div className="flex flex-col gap-2">
+                    {similar.map((p) => {
+                      const st = priceStats.get(p.id);
+                      return (
+                        <button
+                          key={p.id}
+                          onClick={() => openProduct(p)}
+                          className="flex items-center gap-3 rounded-xl border border-slate-200 bg-white p-2 text-left transition hover:border-emerald-500 hover:shadow-sm"
+                        >
+                          <ProductThumb product={p} size={48} contain />
+                          <span className="min-w-0 flex-1">
+                            <span className="line-clamp-2 text-xs font-medium leading-snug text-slate-800">
+                              {productLabel(lang, p.name)}
+                            </span>
+                            {st && st.stores > 0 ? (
+                              <span className="mt-0.5 block text-sm font-bold text-rose-600">
+                                {formatMoney(st.min, st.currency)}
+                              </span>
+                            ) : st && st.outOfStock ? (
+                              <span className="mt-0.5 block text-xs font-medium text-red-500">
+                                {t("Hết hàng")}
+                              </span>
+                            ) : (
+                              <span className="mt-0.5 block text-xs text-slate-400">{t("Chưa có giá")}</span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </aside>
+              )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Map mobile — chỉ hiện trên mobile (lg: đã có map trong left column) */}
+        {(selected || mobileView === "map") && (
+          <section
+            className={`overflow-hidden rounded-xl border border-slate-200 lg:hidden ${
+              mobileView === "map" ? "block" : "hidden"
+            }`}
+          >
+            {/* Header bán kính — hiện khi đã có vị trí (dù xem map thuần hay chi tiết sp) */}
+            {userLoc && (
+              <div className="flex items-center gap-1.5 overflow-x-auto border-b border-slate-100 bg-white px-3 py-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                <span className="inline-flex shrink-0 items-center gap-1 pr-0.5 text-xs font-medium text-slate-500">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z" />
+                    <circle cx="12" cy="10" r="3" />
+                  </svg>
+                  {t("Bán kính")}
+                </span>
+                {[0.05, 0.1, 0.15, 0.3, 0.5, 0.7, 1].map((r) => (
+                  <button
+                    key={r}
+                    onClick={() => setRadiusKm((cur) => (cur === r ? null : r))}
+                    className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs transition ${
+                      radiusKm === r
+                        ? "border-emerald-600 bg-emerald-600 text-white"
+                        : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                    }`}
+                  >
+                    {r < 1 ? `${Math.round(r * 1000)}m` : "1km"}
+                  </button>
+                ))}
+                {radiusKm !== null && (
+                  <button
+                    onClick={() => setRadiusKm(null)}
+                    title={t("Hiện tất cả cửa hàng, không giới hạn bán kính")}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-xs font-medium text-rose-600 transition hover:bg-rose-100"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
+                    {t("Bỏ giới hạn")}
+                  </button>
+                )}
+              </div>
+            )}
+            <div className={`relative z-0 ${mobileView === "map" ? "h-[calc(100vh-11rem)]" : "lg:h-[420px]"}`}>
+              <MapView
+                center={center}
+                userLoc={userLoc}
+                userAddr={userAddr}
+                markers={markers}
+                highlightId={hoverStore}
+                radiusKm={radiusKm}
+                lang={lang}
+                onStorePick={setStoreProducts}
+                onBuy={
+                  selected
+                    ? (store) => openBuyForm(selected, store)
+                    : undefined
+                }
+              />
+            </div>
+          </section>
+        )}
+      </main>
+
+      <footer className="mt-8 border-t border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-6xl flex-col items-center gap-3 px-4 py-7 pb-24 text-center sm:flex-row sm:justify-between sm:pb-7 sm:text-left lg:pb-7">
+          <a
+            href="https://one-solution.vn"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center opacity-90 transition hover:opacity-100"
+            title="One Solution"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/assets/os-logo.png" alt="One Solution" className="h-9 w-auto" />
+          </a>
+          <p className="text-xs leading-relaxed text-slate-500">
+            © {new Date().getFullYear()} <b className="text-slate-700">Affree</b> — {t("sản phẩm của")}{" "}
+            <a
+              href="https://one-solution.vn"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold text-slate-700 transition hover:text-emerald-600"
+            >
+              One Solution
+            </a>
+            .<br />
+            {t("Kết nối mua bán - Không thu phí")}<br />
+            {t("Tìm gì cũng có - Giá hời quanh đây")}
+          </p>
+          <div className="w-full max-w-sm text-center text-[11px] leading-relaxed text-slate-400 sm:w-auto">
+            <ul className="space-y-0.5">
+              <li>{t("Giá & thông tin từ nguồn công khai, có thể thay đổi.")}</li>
+              <li>{t("Hình ảnh · logo · thương hiệu thuộc chủ sở hữu.")}</li>
+              <li>{t("Affree chỉ so sánh giá & dẫn mua, không bán hàng.")}</li>
+            </ul>
+            <p className="mt-1 font-medium text-slate-500">
+              {t("Gỡ nội dung: liên hệ One Solution.")}
+            </p>
+          </div>
+        </div>
+      </footer>
+
+      <button
+        onClick={() => setMobileView((v) => (v === "list" ? "map" : "list"))}
+        className="fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full bg-slate-900 px-5 py-2.5 text-sm font-medium text-white shadow-lg lg:hidden"
+      >
+        {mobileView === "list" ? (
+          <>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M9 18 3 21V6l6-3 6 3 6-3v15l-6 3-6-3Z" />
+              <path d="M9 3v15M15 6v15" />
+            </svg>
+            {t("Bản đồ")}
+          </>
+        ) : (
+          <>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
+            </svg>
+            {t("Danh sách")}
+          </>
+        )}
+      </button>
+
+      {/* Nút lên đầu trang — hiện khi đã kéo xuống xa. Đặt góc phải để không đè nút "Bản đồ". */}
+      {showTop && (
+        <button
+          type="button"
+          aria-label={t("Lên đầu trang")}
+          title={t("Lên đầu trang")}
+          onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+          className="fixed bottom-4 right-4 z-40 flex h-11 w-11 items-center justify-center rounded-full bg-white text-slate-700 shadow-lg ring-1 ring-slate-200 transition hover:bg-slate-50 hover:text-emerald-600"
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="m18 15-6-6-6 6" />
+          </svg>
+        </button>
+      )}
+
+      {/* Trình phát "Nhạc bản quyền" nổi góc dưới–phải (Khúc Chạm Channel). */}
+      <MusicWidget />
+      {albumProduct && (
+        <AlbumModal product={albumProduct} lang={lang} onClose={() => setAlbumProduct(null)} />
+      )}
+
+      {toast && (
+        <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-slate-900 px-4 py-2 text-sm text-white shadow-lg">
+          {toast}
+        </div>
+      )}
+
+      {cartOpen && cartItems.length > 0 && (
+        <CartModal
+          items={cartItems}
+          lang={lang}
+          onClose={() => setCartOpen(false)}
+          onUpdateQty={updateCartQty}
+          onRemove={(pid, sid) => {
+            removeFromCart(pid, sid);
+            if (cartItems.length <= 1) setCartOpen(false);
+          }}
+          onOrderWithAgent={(offers) => {
+            setCartOpen(false);
+            if (offers[0]) setBuyOffer(offers[0]);
+          }}
+        />
+      )}
+
+      {buyOffer && (
+        <OrderAgentModal
+          offer={buyOffer}
+          lang={lang}
+          alternatives={allOffers.filter((o) => o.product.id === buyOffer.product.id)}
+          geoAddr={userAddr}
+          defaultAddress={userAddr}
+          initialQty={cartQtyFor(buyOffer.product.id) || 1}
+          onClose={() => setBuyOffer(null)}
+          onPlaced={(code, chosen) => {
+            recordBuy(chosen);
+            setToast(t("Đã đặt {product} tại {store} · {code}", { product: chosen.product.name, store: chosen.store.name, code }));
+            setTimeout(() => setToast(""), 4000);
+          }}
+        />
+      )}
+
+      {/* Modal "Liên hệ dịch vụ - Affree" — form intake có phân loại nhu cầu (Phương án 1+). */}
+      {contactOpen && (() => {
+        // Validate SĐT theo VÙNG: VN (lang "vi") → di động 10 số đầu 0; nước ngoài → 6–15 số, cho "+".
+        const isVN = lang === "vi";
+        const contactClean = contactPhone.replace(/[\s.\-()]/g, "");
+        const phoneDigits = contactClean.replace(/^(\+?84)/, "0");
+        const phoneValid = isVN ? /^0[35789]\d{8}$/.test(phoneDigits) : /^\+?\d{6,15}$/.test(contactClean);
+        const phoneError = contactPhone.trim().length > 0 && !phoneValid;
+        const emailValid = !contactEmail.trim() || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail.trim());
+        const canSubmit = contactName.trim().length >= 2 && phoneValid && emailValid && contactConsent && !contactSubmitting;
+        // Placeholder thay đổi theo nhu cầu đã chọn — gợi ý cho khách điền cụ thể.
+        const msgPlaceholder = {
+          "tu-van": t("Vd: tư vấn so giá sữa cho quán cà phê, ngân sách 3tr/tháng…"),
+          "hop-tac": t("Vd: muốn đăng sản phẩm mới lên Affree, làm nhãn tài trợ…"),
+          "b2b": t("Vd: lấy sỉ 500kg gạo/tháng, cần báo giá kho bãi…"),
+        }[contactKind];
+        const KINDS: Array<{ key: ContactKind; emoji: string; label: string }> = [
+          { key: "tu-van", emoji: "🛒", label: t("Tư vấn mua sắm") },
+          { key: "hop-tac", emoji: "🤝", label: t("Hợp tác bán hàng") },
+          { key: "b2b", emoji: "📦", label: t("Phân phối / B2B") },
+        ];
+        return (
+          <div
+            className="fixed inset-0 z-[2200] flex items-center justify-center bg-slate-900/30 backdrop-blur-md p-4"
+            onClick={() => setContactOpen(false)}
+          >
+            <div
+              className="liquid-glass flex w-full max-w-md max-h-[90vh] flex-col overflow-hidden rounded-3xl"
+              onClick={(e) => e.stopPropagation()}
+              style={{ WebkitBackdropFilter: "blur(32px)", backdropFilter: "blur(32px)" }}
+            >
+              <div className="relative bg-gradient-to-br from-emerald-50/80 via-white/40 to-sky-50/80 px-5 pb-3 pt-5">
+                <button
+                  onClick={() => setContactOpen(false)}
+                  aria-label={t("Đóng")}
+                  className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full bg-white/80 text-slate-500 shadow-sm transition hover:bg-white hover:text-slate-800"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-600">
+                  {t("Liên hệ Affree")}
+                </p>
+                <h3 className="mt-0.5 text-base font-bold text-slate-900 pr-8">
+                  {t("Để lại liên hệ — phản hồi trong 24h")}
+                </h3>
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setContactError("");
+                  if (contactName.trim().length < 2) { setContactError(t("Vui lòng nhập họ tên (≥ 2 ký tự)")); return; }
+                  if (!phoneValid) { setContactError(isVN ? t("Số điện thoại không hợp lệ — dùng định dạng 09/03/05/07/08") : t("Số điện thoại không hợp lệ — nhập 6–15 chữ số (có thể kèm mã vùng +).")); return; }
+                  if (!emailValid) { setContactError(t("Email không hợp lệ")); return; }
+                  if (!contactConsent) { setContactError(t("Vui lòng tick đồng ý liên hệ qua SĐT")); return; }
+                  setContactSubmitting(true);
+                  // Lưu tên + SĐT + khu vực vào profile cho lần sau auto-fill.
+                  saveProfile({ name: contactName.trim(), phone: phoneDigits, address: contactArea.trim() });
+                  try {
+                    await fetch("/api/contact", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        kind: contactKind,
+                        name: contactName.trim(),
+                        phone: phoneDigits,
+                        area: contactArea.trim(),
+                        email: contactEmail.trim(),
+                        msg: contactMsg.trim(),
+                      }),
+                    });
+                  } catch {
+                    // im lặng — vẫn báo thành công vì đã lưu localStorage
+                  }
+                  setContactSubmitting(false);
+                  setContactOpen(false);
+                  setToast(t("Đã ghi nhận — đội Affree sẽ liên hệ sớm. Cảm ơn bạn!"));
+                  setTimeout(() => setToast(""), 3500);
+                }}
+                className="flex-1 overflow-y-auto px-5 py-4"
+              >
+                <div className="mb-3">
+                  <label className="mb-1.5 block text-[11px] font-semibold text-slate-700">
+                    {t("Bạn cần Affree hỗ trợ gì?")} <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {KINDS.map((k) => {
+                      const active = contactKind === k.key;
+                      return (
+                        <button
+                          key={k.key}
+                          type="button"
+                          onClick={() => setContactKind(k.key)}
+                          className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left text-xs transition ${
+                            active
+                              ? "border-emerald-500 bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200"
+                              : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
+                          }`}
+                        >
+                          <span className="text-base">{k.emoji}</span>
+                          <span className="line-clamp-2 font-medium leading-tight">{k.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <label className="mb-2.5 block">
+                  <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                    {t("Họ tên")} <span className="text-rose-500">*</span>
+                  </span>
+                  <input
+                    type="text"
+                    value={contactName}
+                    onChange={(e) => setContactName(e.target.value)}
+                    required
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100"
+                    placeholder={t("Vd: Nguyễn Văn A")}
+                  />
+                </label>
+
+                <label className="mb-2.5 block">
+                  <span className="mb-1 block text-[11px] font-medium text-slate-600">
+                    {t("SĐT / Zalo")} <span className="text-rose-500">*</span>
+                  </span>
+                  <input
+                    type="tel"
+                    value={contactPhone}
+                    onChange={(e) => setContactPhone(e.target.value)}
+                    required
+                    className={`w-full rounded-xl border bg-white px-3 py-2 text-sm outline-none focus:ring-2 ${
+                      phoneError
+                        ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
+                        : "border-slate-200 focus:border-emerald-400 focus:ring-emerald-100"
+                    }`}
+                    placeholder={isVN ? t("Vd: 09xxxxxxxx") : t("VD: +1 416 555 0123")}
+                  />
+                  {phoneError && (
+                    <span className="mt-1 block text-[11px] text-rose-600">
+                      {isVN
+                        ? t("Số chưa đúng định dạng — bắt đầu bằng 03/05/07/08/09, đủ 10 số")
+                        : t("Số điện thoại không hợp lệ — nhập 6–15 chữ số (có thể kèm mã vùng +).")}
+                    </span>
+                  )}
+                </label>
+
+                <label className="mb-2.5 block">
+                  <span className="mb-1 block text-[11px] font-medium text-slate-600">{t("Khu vực")}</span>
+                  <input
+                    type="text"
+                    value={contactArea}
+                    onChange={(e) => setContactArea(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100"
+                    placeholder={t("Vd: TP HCM, Q1 (tự điền từ định vị)")}
+                  />
+                </label>
+
+                {(contactKind === "hop-tac" || contactKind === "b2b") && (
+                  <label className="mb-2.5 block">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-600">{t("Email")}</span>
+                    <input
+                      type="email"
+                      value={contactEmail}
+                      onChange={(e) => setContactEmail(e.target.value)}
+                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100"
+                      placeholder={t("Vd: ten@congty.com")}
+                    />
+                  </label>
+                )}
+
+                <label className="mb-3 block">
+                  <span className="mb-1 block text-[11px] font-medium text-slate-600">{t("Nội dung cụ thể")}</span>
+                  <textarea
+                    value={contactMsg}
+                    onChange={(e) => setContactMsg(e.target.value)}
+                    rows={3}
+                    className="w-full resize-none rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100"
+                    placeholder={msgPlaceholder}
+                  />
+                </label>
+
+                <label className="mb-3 flex items-start gap-2 text-[12px] text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={contactConsent}
+                    onChange={(e) => setContactConsent(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 cursor-pointer accent-emerald-600"
+                  />
+                  <span>{t("Tôi đồng ý Affree liên hệ lại qua SĐT/Zalo đã cung cấp.")}</span>
+                </label>
+
+                {contactError && (
+                  <p className="mb-2 rounded-lg bg-rose-50 px-3 py-2 text-[12px] text-rose-700 ring-1 ring-rose-100">
+                    {contactError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={!canSubmit}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 active:scale-95 disabled:cursor-not-allowed disabled:bg-slate-300"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7Z"/></svg>
+                  {contactSubmitting ? t("Đang gửi…") : t("Gửi liên hệ")}
+                </button>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal sản phẩm của 1 cửa hàng — mở từ pin trên bản đồ */}
+      {storeProducts && catalog && (
+        <StoreProductsPage
+          store={storeProducts}
+          offers={catalog.offers.filter((o) => o.storeId === storeProducts.id)}
+          productMap={new Map(catalog.products.map((p) => [p.id, p]))}
+          userLoc={userLoc}
+          lang={lang}
+          headerH={headerH}
+          onClose={() => setStoreProducts(null)}
+          onBuy={(ranked) => {
+            setStoreProducts(null);
+            setBuyOffer(ranked);
+          }}
+        />
+      )}
+
+      {/* Modal "Sản phẩm trong túi" — mở từ nút ⓘ trên thẻ túi. Bấm ⓘ trên từng SP → mở [[infoProduct]]. */}
+      {tuiInfo && catalog && (
+        <div
+          className="fixed inset-0 z-[2200] flex items-center justify-center bg-black/40 backdrop-blur-md p-4"
+          onClick={() => setTuiInfo(null)}
+        >
+          <div
+            className="flex w-full max-w-md max-h-[90vh] flex-col overflow-hidden rounded-3xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="relative bg-gradient-to-br from-violet-50 via-white to-emerald-50 px-5 pb-4 pt-5">
+              <button
+                onClick={() => setTuiInfo(null)}
+                aria-label={t("Đóng")}
+                className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full bg-white/80 text-slate-500 shadow-sm transition hover:bg-white hover:text-slate-800"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-violet-600">
+                🛍️ {loaiLabel(tuiInfo.loai)}
+              </p>
+              <h3 className="mt-0.5 pr-8 text-base font-bold leading-snug text-slate-900">
+                {productLabel(lang, tuiInfo.tenTui)}
+              </h3>
+              <p className="mt-1 truncate text-xs text-slate-500">
+                {tuiInfo.chuyenTrang} · {t("{n} món", { n: tuiInfo.items.length })} · {formatMoney(tuiCombo(tuiInfo))}
+              </p>
+            </div>
+            <div className="flex-1 overflow-y-auto px-3 py-3">
+              <ul className="space-y-2">
+                {tuiInfo.items.map((it) => {
+                  const p = catalog.products.find((x) => x.id === it.productId);
+                  const gia = it.gia || priceStats.get(it.productId)?.min || 0;
+                  return (
+                    <li key={it.productId} className="rounded-xl border border-slate-200 bg-white p-2.5">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-slate-50">
+                          {p ? <ProductThumb product={p} size={48} contain /> : <span className="text-xs font-bold text-slate-400">{it.name.slice(0, 2)}</span>}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="line-clamp-2 text-sm font-medium leading-snug text-slate-800">{p?.name || it.name}</p>
+                          {p && (p.brand || p.unit) && <p className="truncate text-[11px] text-slate-400">{[p.brand, unitLabel(lang, p.unit)].filter(Boolean).join(" · ")}</p>}
+                          {gia > 0 && <p className="mt-0.5 text-sm font-bold text-rose-600">{formatMoney(gia)}</p>}
+                        </div>
+                      </div>
+                      {p?.info && (
+                        <p className="mt-2 whitespace-pre-wrap rounded-lg bg-slate-50 px-3 py-2 text-[12px] leading-relaxed text-slate-600">{p.info}</p>
+                      )}
+                      {p?.certifications && p.certifications.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {p.certifications.map((url, i) => (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <a key={i} href={url} target="_blank" rel="noopener noreferrer" title={t("Chứng nhận {n}", { n: i + 1 })} className="flex h-12 w-12 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-white transition hover:border-emerald-400">
+                              <img src={url} alt={t("Chứng nhận {n}", { n: i + 1 })} loading="lazy" className="h-full w-full object-contain p-1" />
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+            <div className="border-t border-slate-100 bg-slate-50 px-5 py-3">
+              <button
+                type="button"
+                onClick={() => { addTuiToCart(tuiInfo); setTuiInfo(null); }}
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 py-2.5 text-sm font-semibold text-white transition hover:bg-amber-600"
+              >
+                🛍️ {t("Mua cả túi")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal thông tin sản phẩm (nút ⓘ) */}
+      {infoProduct && (
+        <div
+          className="fixed inset-0 z-[2200] flex items-center justify-center bg-black/30 backdrop-blur-md p-4"
+          onClick={() => setInfoProduct(null)}
+        >
+          <div
+            className="liquid-glass flex w-full max-w-md max-h-[90vh] flex-col overflow-hidden rounded-3xl"
+            onClick={(e) => e.stopPropagation()}
+            style={{ WebkitBackdropFilter: "blur(32px)", backdropFilter: "blur(32px)" }}
+          >
+            {/* Header gradient + thumb + tên */}
+            <div className="relative bg-gradient-to-br from-emerald-50/80 via-white/40 to-sky-50/80 px-5 pb-4 pt-5">
+              <button
+                onClick={() => setInfoProduct(null)}
+                aria-label={t("Đóng")}
+                className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full bg-white/80 text-slate-500 shadow-sm backdrop-blur transition hover:bg-white hover:text-slate-800"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
+              <div className="flex items-start gap-4">
+                <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-slate-100">
+                  <ProductThumb product={infoProduct} size={80} contain />
+                </div>
+                <div className="min-w-0 flex-1 pr-8 pt-1">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-600">
+                    {t("Thông tin sản phẩm")}
+                  </p>
+                  <h3 className="mt-0.5 text-base font-bold leading-snug text-slate-900">
+                    {infoProduct.name}
+                  </h3>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    {infoProduct.brand && (
+                      <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 ring-1 ring-slate-200">
+                        {infoProduct.brand}
+                      </span>
+                    )}
+                    {infoProduct.unit && (
+                      <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200">
+                        {unitLabel(lang, infoProduct.unit)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Body cuộn được */}
+            <div className="flex-1 overflow-y-auto px-5 py-4">
+              {infoProduct.info ? (
+                <section>
+                  <h4 className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                    {t("Mô tả")}
+                  </h4>
+                  <div className="whitespace-pre-wrap rounded-xl bg-slate-50/80 px-4 py-3 text-sm leading-relaxed text-slate-700 ring-1 ring-slate-100">
+                    {infoProduct.info}
+                  </div>
+                </section>
+              ) : (
+                <p className="rounded-xl bg-slate-50/80 px-4 py-6 text-center text-xs text-slate-400 ring-1 ring-slate-100">
+                  {t("Chưa có mô tả cho sản phẩm này.")}
+                </p>
+              )}
+
+              {infoProduct.certifications && infoProduct.certifications.length > 0 && (
+                <section className="mt-5">
+                  <h4 className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="8" r="7"/><path d="M8.21 13.89 7 22l5-3 5 3-1.21-8.12"/></svg>
+                    {t("Chứng nhận")}
+                    <span className="rounded-full bg-emerald-100 px-1.5 text-[10px] font-bold text-emerald-700">
+                      {infoProduct.certifications.length}
+                    </span>
+                  </h4>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {infoProduct.certifications.map((url, i) => (
+                      <a
+                        key={i}
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="group relative block overflow-hidden rounded-lg border border-slate-200 bg-white transition hover:border-emerald-400 hover:shadow-md"
+                      >
+                        <div className="flex aspect-square items-center justify-center bg-slate-50">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={url}
+                            alt={t("Chứng nhận {n}", { n: i + 1 })}
+                            loading="lazy"
+                            className="h-full w-full object-contain p-1.5"
+                          />
+                        </div>
+                        <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/60 to-transparent px-2 pb-1 pt-4 text-[10px] font-medium text-white opacity-0 transition group-hover:opacity-100">
+                          {t("Xem ảnh lớn")}
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="border-t border-slate-100 bg-white/60 px-5 py-3">
+              <button
+                onClick={() => setInfoProduct(null)}
+                className="w-full rounded-xl bg-slate-900 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800"
+              >
+                {t("Đóng")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {buyProduct && (
+        <div
+          className="fixed inset-0 z-[2200] flex items-center justify-center bg-slate-900/30 backdrop-blur-md p-4"
+          onClick={() => !buySubmitting && setBuyProduct(null)}
+        >
+          <div
+            className="liquid-glass w-full max-w-md max-h-[85vh] overflow-y-auto rounded-3xl p-5 ring-1 ring-amber-200/70"
+            onClick={(e) => e.stopPropagation()}
+            style={{ WebkitBackdropFilter: "blur(32px)" }}
+          >
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <ProductThumb product={buyProduct} size={44} />
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-semibold text-slate-800">{buyProduct.name}</p>
+                  <p className="truncate text-xs text-slate-500">
+                    {buyProduct.brand} · {unitLabel(lang, buyProduct.unit)}
+                    {(() => {
+                      const ps = priceStats.get(buyProduct.id);
+                      return ps?.min ? ` · ${formatMoney(ps.min, ps.currency)}` : "";
+                    })()}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => !buySubmitting && setBuyProduct(null)}
+                aria-label={t("Đóng")}
+                className="shrink-0 rounded-lg px-2 py-1 text-lg leading-none text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+              >
+                ✕
+              </button>
+            </div>
+
+            <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              {t("Điền thông tin nhận hàng, shop sẽ liên hệ xác nhận và giao tận nơi.")}
+            </p>
+
+            <div className="space-y-2.5">
+              <input
+                value={buyName}
+                onChange={(e) => setBuyName(e.target.value)}
+                placeholder={t("Họ tên người nhận *")}
+                autoFocus
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-100"
+              />
+              <input
+                value={buyPhone}
+                onChange={(e) => setBuyPhone(e.target.value)}
+                type="tel"
+                inputMode="tel"
+                placeholder={t("Số điện thoại / Zalo *")}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-100"
+              />
+              <input
+                value={buyAddr}
+                onChange={(e) => setBuyAddr(e.target.value)}
+                placeholder={t("Địa chỉ giao hàng")}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-100"
+              />
+              <div className="flex items-center gap-3">
+                <span className="text-sm text-slate-500">{t("Số lượng")}</span>
+                <div className="flex items-center overflow-hidden rounded-lg border border-slate-300">
+                  <button
+                    onClick={() => setBuyQty((q) => Math.max(1, q - 1))}
+                    className="px-3 py-2 text-slate-600 transition hover:bg-slate-100"
+                  >
+                    −
+                  </button>
+                  <span className="min-w-[2.5rem] text-center text-sm font-semibold">{buyQty}</span>
+                  <button
+                    onClick={() => setBuyQty((q) => Math.min(99, q + 1))}
+                    className="px-3 py-2 text-slate-600 transition hover:bg-slate-100"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+              <textarea
+                value={buyNote}
+                onChange={(e) => setBuyNote(e.target.value)}
+                rows={2}
+                placeholder={t("Ghi chú (tuỳ chọn): màu sắc, kích cỡ, thời gian nhận…")}
+                className="w-full resize-none rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-100"
+              />
+            </div>
+
+            <button
+              onClick={submitBuy}
+              disabled={buySubmitting}
+              className="mt-4 w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-amber-600 disabled:opacity-60"
+            >
+              {buySubmitting ? t("Đang gửi…") : t("Gửi yêu cầu mua")}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,240 @@
+/**
+ * Phiên bản app + lịch sử + lộ trình.
+ *
+ * NGUYÊN TẮC GHI:
+ *  - HAI CẤP: phiên bản CHA = MAJOR.MINOR (vd 1.3); phiên bản CON = PATCH bên trong cha (vd 1.3.1).
+ *    Mỗi `VersionEntry` là 1 bản CHA chứa nhiều `children` (sub-version).
+ *    `date` mỗi sub-version ở dạng "DD.MM.YYYY". Mỗi NGÀY phát hành = 1 sub-version.
+ *    Sang ngày mới CÙNG MAJOR.MINOR → thêm sub-version 1.3.2, 1.3.3, …
+ *    Đổi cấp lớn (đợt nâng cấp lớn) → tạo CHA mới 1.4 với sub-version 1.4.1.
+ *  - Chỉ viết những gì NGƯỜI DÙNG CUỐI nhìn thấy/cảm nhận được.
+ *  - Không lộ thông tin nội bộ (tên nhân sự, tên sheet/kho dữ liệu, tên đối tác,
+ *    công thức tính, quy tắc xếp hạng, mã nguồn/khoá cấu hình, kế hoạch kỹ thuật…).
+ *  - Diễn đạt mọi nội dung sao cho người ngoài đọc cũng hiểu (không "biệt ngữ").
+ *  - Mỗi lần phát hành: thêm sub-version mới lên ĐẦU `children` của bản cha tương ứng;
+ *    bump APP_VERSION sang sub-version mới nhất.
+ *  - Khi 1 mục "Sắp ra mắt" đã làm xong → CHUYỂN sang sub-version tương ứng,
+ *    đồng thời xoá khỏi ROADMAP để giữ trang Phiên bản luôn đúng thực tế.
+ */
+export const APP_VERSION = "1.3.3";
+
+export interface SubReleaseEntry {
+  /** Sub-version (PATCH), vd "1.3.1". */
+  subVersion: string;
+  date?: string;
+  highlights: string[];
+}
+
+export interface VersionEntry {
+  /** Bản CHA (MAJOR.MINOR), vd "1.3". */
+  version: string;
+  /** Ngày bản cha bắt đầu (ngày của sub-version đầu tiên). */
+  date?: string;
+  /** Sub-version, MỚI NHẤT ở đầu mảng. */
+  children: SubReleaseEntry[];
+}
+
+/** Lịch sử các bản, MỚI NHẤT ở đầu mảng. */
+export const VERSION_HISTORY: VersionEntry[] = [
+  {
+    version: "1.3",
+    date: "24.06.2026",
+    children: [{
+      subVersion: "1.3.3",
+      date: "26.06.2026",
+      highlights: [
+        "Các khu vực sản phẩm ở trang chủ (Worldcup, Đồ uống, Hàng thiết yếu…) có thêm nút mũi tên ‹ › để cuộn qua lại khi xem trên máy tính",
+        "Bỏ con số đếm số lượng sản phẩm bên cạnh tên danh mục ở trang chủ cho gọn gàng",
+        "Khu 'Có gì trong bản' giờ chỉ mở sẵn bản con mới nhất; các bản con cũ hơn bấm 'Xem chi tiết' mới xổ ra cho gọn",
+        "Thu hẹp khoảng trống giữa thanh địa chỉ và ô tìm sản phẩm — ô tìm kiếm nằm cao hơn, tận dụng diện tích màn hình tốt hơn (nhất là trên điện thoại)",
+        "Khi vị trí ở nước ngoài, app dịch sang tiếng Anh đầy đủ hơn — cả tên khu vực/danh mục (vd Đồ uống → Drinks, Trang sức → Jewelry) lẫn tên sản phẩm & túi combo (dịch thoát nghĩa, không dịch máy từng chữ); thương hiệu riêng (Pepsi, Hảo Hảo, PNJ…) giữ nguyên",
+        "Khi ở nước ngoài, các khu vực không có hàng bán quanh đó (vd 'Giỏ tạp hóa' toàn hàng VN) được ẩn hẳn cho gọn, thay vì hiện ô trống",
+        "Làm gọn phần ghi chú cuối trang (chân trang): gom 3 dòng miễn trừ vào một khung bo góc nhẹ, tách riêng dòng 'liên hệ gỡ nội dung' cho dễ thấy",
+        "Bấm vào một danh mục/tệp sản phẩm giờ hiện sản phẩm GOM THEO CỬA HÀNG — mỗi cửa hàng một hàng cuộn ngang; bấm 'Xem tất cả' của một cửa hàng sẽ mở danh sách sản phẩm của cửa hàng đó theo chiều dọc (giống khu sản phẩm ở trang chủ), 'Quay lại' để về danh sách các cửa hàng",
+        "Sửa lỗi các popup (giỏ hàng/đặt hàng, thông tin sản phẩm, liên hệ dịch vụ) bị thanh tiêu đề ở trên che mất phần đầu — giờ mọi popup luôn nổi hẳn lên trên",
+        "Icon lửa 🔥 ở 'Giá hời quanh đây' cháy sống động hơn: thêm quầng sáng ấm nhấp nháy + nhún lên xuống như ngọn lửa đang liếm",
+        "Khu 'Đồ ăn' tự đổi tên theo bữa ở giờ ĐỊA PHƯƠNG nơi bạn đang xem: Bữa sáng (5–10h) · Bữa trưa (10–14h) · Bữa xế (14–17h) · Bữa tối (17–22h) · Bữa khuya (22–5h) — đều kèm 'quanh đây'; xem cửa hàng ở nước ngoài thì tính theo giờ nước đó (tiếng Anh: Breakfast/Lunch/Afternoon snacks/Dinner/Late-night eats nearby)",
+        "Tiêu đề các khu ở trang chủ (World Cup, Đồ uống, Dịch vụ quanh đây, Giá hời quanh đây…) được phóng to & in đậm hơn để nổi bật, không còn lẫn cỡ chữ với tên sản phẩm bên dưới",
+        "Các thẻ ở 'Dịch vụ quanh đây' và 'Nhãn tài trợ - Nhãn phổ biến' nay có viền màu mảnh ăn theo màu nhận diện của thẻ (logo nền tím → viền tím, nền xanh → viền xanh…) cho dễ phân tách",
+        "Thẻ sản phẩm ở trang chủ & các trang danh mục có viền dày hơn một chút, nhìn rõ ranh giới từng thẻ",
+        "Khu 'Nhạc bản quyền' có thêm icon nốt nhạc 🎵 nhảy múa (nhún + lắc theo nhịp) cho sinh động",
+        "Dòng tên thương hiệu · đơn vị dưới mỗi sản phẩm: tên dài (vd 'One AI Production · Album') sẽ tự chạy ngang để đọc đủ, tên ngắn giữ nguyên",
+        "Thêm trình phát 'Nhạc bản quyền' nổi ở góc dưới–phải: nghe các ca khúc của Khúc Chạm Channel ngay trong app, chọn từng bài để phát, thu nhỏ gọn khi không dùng",
+      ],
+    }, {
+      subVersion: "1.3.2",
+      date: "25.06.2026",
+      highlights: [
+        "Bấm vào logo nhãn tài trợ → mở thẳng trang cửa hàng của chuỗi (vd Astra Bean) — không bị giới hạn quốc gia",
+        "Tag 'TÀI TRỢ / PHỔ BIẾN' chuyển lên đỉnh thẻ logo, không còn che lên tên/biểu tượng",
+        "Logo nhãn tự nhận màu nền theo bộ nhận diện brand, phủ đều cả thẻ (Mencode vàng, Vinamilk xanh, Beauty Republic gold…)",
+        "Trang 'Phiên bản' chia 2 cấp cha–con: bản 1.3 chứa các bản con 1.3.1, 1.3.2…; mục đánh số dọc, dễ đọc trên máy tính",
+        "Đổi vị trí trên thanh đầu: giỏ hàng & lịch sử lên trên, ô địa chỉ xuống dưới để bố cục cân đối hơn",
+        "Bản đồ: bấm xem sản phẩm của cửa hàng → mở trang riêng có tên cửa hàng làm tiêu đề, danh mục cuộn ngang, sản phẩm xếp dọc như trang chủ",
+        "Khu vực sự kiện (vd Worldcup) đẩy lên đầu để dễ thấy",
+        "Hiển thị spinner 'đang tải dữ liệu' rõ ràng khi catalog chưa nạp xong",
+        "Tệp 'Dịch vụ' giờ liệt kê đúng các dịch vụ OCS cung cấp (định giá, xây dựng, nhà đất, B2B, …)",
+        "Icon lửa 🔥 trong 'Giá hời quanh đây' có hiệu ứng nhấp nháy sinh động",
+        "Túi ghép / túi đôi / túi đa dạng: thêm nút ⓘ để xem chi tiết từng sản phẩm trong túi",
+        "Cập nhật hiệu ứng kính (liquid glass) theo phong cách iOS / macOS 26-27 cho các popup",
+        "Bản đồ chỉ hiển thị cửa hàng cùng quốc gia user đang đứng (vd ở Canada → không hiện cửa hàng VN)",
+      ],
+    }, {
+      subVersion: "1.3.1",
+      date: "24.06.2026",
+      highlights: [
+      // Bản đồ & vị trí
+      "Bản đồ: chú thích hiện loại cửa hàng kèm số lượng quanh bạn",
+      "Bản đồ: chạm vào pin cửa hàng → mở nhanh trang sản phẩm của cửa hàng đó",
+      "Bản đồ: tắt danh sách cửa hàng thì các pin trên bản đồ cũng ẩn theo",
+      "Lọc theo bán kính: bản đồ tự phóng to/thu nhỏ cho khớp vùng đã chọn",
+      "Tìm địa chỉ ngoài Việt Nam: bản đồ tự bay tới đúng vị trí",
+
+      // Nhãn tài trợ - Nhãn phổ biến
+      "Khu vực 'Nhãn tài trợ - Nhãn phổ biến' đổi tên rõ ràng, phân biệt 2 nhóm",
+      "Mỗi logo có tag 'TÀI TRỢ' hoặc 'PHỔ BIẾN' để dễ nhận biết",
+      "Logo nhãn tài trợ được bo tròn cho thẩm mỹ",
+      "Tên khu vực canh trái, đồng nhất phong cách với 'Dịch vụ quanh đây'",
+
+      // Khu vực sản phẩm bổ sung
+      "Thêm khu vực 'Worldcup' (sản phẩm theo mùa giải)",
+      "Thêm khu vực 'Túi ghép - đôi - đa dạng' (gợi ý mua theo combo)",
+      "Thêm khu vực 'Hàng thiết yếu' (đường, muối, tiêu, bột ngọt…)",
+      "Thêm khu vực 'Hè - Đẹp - Khoẻ' (hoá mỹ phẩm cho nam, nữ, túi)",
+
+      // So sánh giá & cửa hàng
+      "Nút 'Chỉ đường' chuyển màu xanh dương để nhận biết là liên kết",
+      "Dưới giá hiển thị thời điểm cập nhật và tình trạng còn/hết hàng",
+
+      // Trang sản phẩm & danh mục
+      "Popup 'Thông tin sản phẩm' hiện giữa màn hình (cả điện thoại & máy tính), có hiệu ứng kính mờ",
+      "Popup thông tin có hình chứng nhận sản phẩm kèm theo",
+      "Form thông tin có tiêu đề rõ và bố cục dễ đọc",
+      "Mỗi danh mục và mỗi nhãn hàng có trang riêng, đường dẫn gọn dễ chia sẻ",
+
+      // Quốc gia / khu vực
+      "Hiển thị sản phẩm theo quốc gia bạn đang đứng; nguồn bán online vẫn hiện ở mọi nơi",
+      "Mở 'trang cửa hàng' của một chuỗi qua đường dẫn ngắn (vd /astrabean): xem toàn bộ sản phẩm của chuỗi đó, không bị giới hạn quốc gia",
+      "Nhãn 'Cửa hàng' ở tiêu đề lấy đúng màu nhận diện của chuỗi",
+
+      // Giỏ hàng & đặt hàng
+      "Giỏ hàng: hiệu ứng nổi bật khi thêm sản phẩm (rung nhẹ + dấu +1)",
+      "Bộ chọn số lượng (− số +) trong giỏ hàng",
+
+      // Phiên bản
+      "Trang 'Phiên bản' gọn lại: bản cũ ẩn chi tiết, bấm 'Xem chi tiết' mới mở ra",
+      "Chip phiên bản 'v…' (kèm biểu tượng 'i') hiện trên cả điện thoại",
+      "Đã ẩn các quy tắc nội bộ khỏi trang Phiên bản — mọi người đều có thể đọc",
+
+      // Khác
+      "Có form 'Liên hệ dịch vụ', kèm đường dẫn sang dịch vụ làm hồ sơ hộ",
+      "Cảm giác 'kính mờ' (liquid glass) đồng bộ trên popup và nền, mọi thiết bị",
+      "Có thể chọn bán kính cho mục 'Giá hời quanh đây' (500m / 1km / 2km / 3km / 5km)",
+      ],
+    }],
+  },
+  {
+    version: "1.2",
+    date: "06.2026",
+    children: [{
+      subVersion: "1.2.1",
+      date: "06.2026",
+      highlights: [
+        "Bản đồ mới (vector tile, OpenStreetMap), mượt hơn và xoay/zoom tốt hơn",
+        "Tìm địa chỉ kể cả ngoài Việt Nam → bản đồ tự bay tới đúng vị trí",
+        "Lọc cửa hàng theo bán kính (50m – 1km) quanh bạn",
+        "Tìm kiếm sản phẩm nhanh và gợi ý tốt hơn",
+        "Giỏ hàng & lịch sử mua, báo khi sản phẩm bạn quan tâm giảm giá",
+        "Đặt hàng nhanh qua trợ lý ảo (mô phỏng)",
+      ],
+    }],
+  },
+  {
+    version: "1.0",
+    date: "05.2026",
+    children: [{
+      subVersion: "1.0.1",
+      date: "05.2026",
+      highlights: [
+        "So sánh giá nhiều nơi bán quanh bạn",
+        "Định vị / nhập địa chỉ → xem khoảng cách tới cửa hàng",
+        "Hiển thị giá theo tiền tệ cửa hàng (₫ / $)",
+        "Gợi ý sản phẩm bán chạy quanh bạn",
+        "Bản đồ cửa hàng + chỉ đường",
+      ],
+    }],
+  },
+];
+
+export interface RoadmapSection {
+  group: string;
+  emoji: string;
+  items: string[];
+}
+
+/** Tính năng đang phát triển — mô tả hướng người dùng, không lộ chi tiết kỹ thuật. */
+export const ROADMAP: RoadmapSection[] = [
+  {
+    group: "Bản đồ & vị trí",
+    emoji: "🗺️",
+    items: [
+      "Bấm 'Mua hàng' trên pin cửa hàng → mở thẳng trợ lý đặt hàng (đang còn cần polish)",
+      "Đổi 'Sửa vị trí' sang dạng popup giữa màn hình cho dễ thao tác",
+      "Tinh chỉnh nhãn 'gần nhất / rẻ nhất' để không che tên cửa hàng",
+    ],
+  },
+  {
+    group: "So sánh giá & cửa hàng",
+    emoji: "🏪",
+    items: [
+      "Khi xem chi nhánh khác, hiển thị thẻ thông tin phân biệt rõ với chi nhánh mặc định",
+      "Đổi chữ 'Chênh' sang cách diễn đạt thân thiện hơn",
+      "Cùng chuỗi: gộp lại, mở ra xem nhiều chi nhánh",
+      "Tính cả phí ship vào so sánh giá",
+      "Mở rộng nơi bán cho nhiều dòng sản phẩm",
+    ],
+  },
+  {
+    group: "Giỏ hàng & đặt hàng",
+    emoji: "🛒",
+    items: [
+      "Nút 'Bỏ vào giỏ' xuất hiện ngay tại danh sách so sánh giá",
+      "Giỏ hàng gộp nhiều nguồn (thanh toán 1 lần)",
+      "Chọn khung giờ giao hàng trong ngày",
+    ],
+  },
+  {
+    group: "Trang sản phẩm & danh mục",
+    emoji: "📦",
+    items: [
+      "Vào 'Xem tất cả' của một danh mục: bỏ thanh tìm kiếm & bản đồ, dùng tên danh mục làm tiêu đề, có nút quay lại trang chính",
+      "Đổi tên nhóm 'Khác' sang tên cụ thể hơn cho dễ hiểu",
+    ],
+  },
+  {
+    group: "Khu vực 'Dịch vụ quanh đây' & 'Nhãn tài trợ'",
+    emoji: "✨",
+    items: [
+      "Tinh chỉnh viền các thẻ nhãn cho sát nhau hơn, đồng nhất với 'Dịch vụ quanh đây'",
+      "Khi có sự kiện lớn (vd. giải bóng đá), hiện biểu tượng ngôi sao nổi bật, vào nhanh nhóm sản phẩm liên quan; bật/tắt được theo thời điểm",
+    ],
+  },
+  {
+    group: "Trải nghiệm trên điện thoại",
+    emoji: "📱",
+    items: [
+      "Tối ưu thân thiện hơn cho màn hình nhỏ",
+      "Dòng địa chỉ dài tự xuống dòng để thấy đủ nội dung khác trên thẻ",
+      "Đồng bộ hiệu ứng chạy của dòng địa chỉ trong các thẻ (chỗ chạy, chỗ không)",
+      "Sửa hiệu ứng khi rê chuột vào thẻ sản phẩm (đang bị lệch ở một số máy)",
+    ],
+  },
+  {
+    group: "Khám phá theo khu vực",
+    emoji: "🌐",
+    items: [
+      "Khi đang ở Việt Nam, thêm mục 'Hàng nước ngoài' bên cạnh hàng trong nước",
+      "Ưu tiên hiển thị cửa hàng ở khu vực gần bạn nhất trước",
+    ],
+  },
+];
